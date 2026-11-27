@@ -13,6 +13,9 @@ rustls = { version = "=0.23.20", default-features = false, features = ["ring", "
 rustls-pemfile = "=2.2.0"
 sha2 = "=0.10.8"
 
+[dev-dependencies]
+sha2 = "=0.10.8"
+
 [[bin]]
 name = "keymorph-relay"
 path = "src/main.rs"

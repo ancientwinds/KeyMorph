@@ -18,10 +18,16 @@ The phone shells are SwiftUI and Kotlin. They were not compiled on this machine:
 
 In this tree, `keymorph-nist/runs/successor/result.json` is the sixth draw and `pass_recorded` is true. `keymorph-nist/runs/fixture-2015/result.json` executed the same fifteen procedures on the Java `Random(1)` state and `pass_recorded` is false: one template partition is at proportion 0.9790. The analyzer exits 0 only for the successor directory.
 
+## Docs
+
+`docs/architecture.md`, `docs/deployment.md`, `docs/threat-boundaries.md`, `docs/nist.md`, and `docs/testing.md`. The proof is not copied into this repository.
+
 ## Tests
 
+What exists, what passed, and what was not run is `docs/testing.md`.
+
 ```
-cargo test
+cargo test --workspace
 ```
 
 The Java golden state is `keymorph-core/tests/fixtures/km-java-state.bin`. `pad` of that state matches `κ`, and three factor-0 steps match the dumped state. `Stream_Java` is not the pad.

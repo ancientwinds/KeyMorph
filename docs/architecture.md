@@ -1,0 +1,23 @@
+# Architecture
+
+KeyMorph is one room and one shared state. The message cipher is a pad: clone the state, walk factor 0, and exclusive-or the message with `κ` of each step, truncated to the message length. It is not ChaCha20, AES, or a key-derivation function. `N` is 32. One `κ` block is the low 8 bits of each agent level.
+
+The live step runs only inside Apply, after a full certificate, and only when the frame counter equals the local counter. It folds each byte of the big-endian counter and the raw plaintext into agent `j mod 32`, wraps with signed mod 256, and takes one factor-0 step. The clone walk does not write the live state. An acknowledgement does not step the chain.
+
+```
+app-ios / app-android     shells. They do not implement the pad.
+keymorph-ffi              C ABI. Secrets cross as caller-owned bytes.
+keymorph-core             pad, frames, certificates, Apply, wipe
+keymorph-bootstrap        in-person header and state QR chunks
+keymorph-store            at-rest wrapper. Not the message cipher.
+keymorph-relay            TLS mailbox. Opaque blobs.
+keymorph-nist             SP 800-22 on pad bytes
+keymorph-analyzer         reads result.json
+keymorph-visualizer       charts that file
+```
+
+A message the holder may send is proposed, co-signed by the other members, and released once for that parent. The relay stores the frame bytes. It does not parse them and it does not learn the plaintext. A peer who missed the apply reads the blob later and applies the same certificate. A second ciphertext for the same parent is refused.
+
+At rest, the state is sealed with a wrapping key. Share A is device-bound. Share B is Argon2id over the code. The message pad is not that key. TLS to the relay is separate from the pad.
+
+The theorems are written at `/cursor/stores/bc-26b36f73-650f-4f5a-ade2-23918b95ad10/docs/keymorph-proof.md`. This repository does not copy that document. H1, H2, and L1 are open. A NIST chart is not a proof of them.
