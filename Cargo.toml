@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "keymorph-core",
+    "keymorph-nist",
+    "keymorph-analyzer",
+    "keymorph-visualizer",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+rust-version = "1.83"

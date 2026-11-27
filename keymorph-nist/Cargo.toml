@@ -1,0 +1,15 @@
+[package]
+name = "keymorph-nist"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SP 800-22 runner for a KeyMorph pad sample. A skip fails the process."
+publish = false
+
+[dependencies]
+keymorph-core = { path = "../keymorph-core" }
+sha2 = "0.10.8"
+serde_json = "1.0.132"
+getrandom = "0.2"
+rand_core = { version = "0.6.4", features = ["getrandom"] }

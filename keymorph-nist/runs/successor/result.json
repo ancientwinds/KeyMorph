@@ -1,0 +1,26 @@
+{
+  "pass_recorded": false,
+  "generator": "OsRng full state, Definition 7 pad. Not a 32-byte seed.",
+  "commit": "recorded with this tree",
+  "bits": 200000,
+  "sequences": 20,
+  "note": "The 2015 Rijndael ciphertext and Stream_Java are not this sample.",
+  "reason": "A skipped SP 800-22 test fails the record. This is not a NIST pass unless pass_recorded is true.",
+  "tests": [
+    {"name": "frequency", "p_value": 0.21330930508339746, "passed": true, "applicable": true, "detail": "proportion=1.0000 uniformity=0.213309"},
+    {"name": "runs", "p_value": 0.7399182920946539, "passed": true, "applicable": true, "detail": "proportion=0.9500 uniformity=0.739918"},
+    {"name": "block_frequency", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "longest_run", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "rank", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "spectral", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "non_overlapping_template", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "overlapping_template", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "universal", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "linear_complexity", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "serial", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "approximate_entropy", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "cumulative_sums", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "random_excursions", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"},
+    {"name": "random_excursions_variant", "p_value": null, "passed": false, "applicable": false, "detail": "not executed"}
+  ]
+}
