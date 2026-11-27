@@ -1110,6 +1110,26 @@ fn relay_blob_is_not_installed_as_state() {
 }
 
 #[test]
+fn kill_switch_queues_destroy_without_waiting_and_deletes_first() {
+    let mut devices = trio();
+    assert_eq!(devices[0].holder(), Some(0));
+    let id = devices[0].mailbox_id();
+    let mut relay = RecordingRelay::new();
+    let proposal = devices[0].kill_switch(&mut relay).expect("holder queues 0x04");
+    let decoded = decode(&proposal, 3).expect("proposal is a frame");
+    assert_eq!(decoded.signatures.len(), 1, "does not wait for the other members");
+    assert_eq!(relay.deleted, vec![id]);
+    assert_eq!(devices[0].mailbox_id(), [0u8; 16]);
+    assert!(devices[0].is_destroyed());
+    assert!(!devices[1].is_destroyed());
+    let other = devices[1].mailbox_id();
+    let mut relay = RecordingRelay::new();
+    assert!(devices[1].kill_switch(&mut relay).is_none());
+    assert_eq!(relay.deleted, vec![other]);
+    assert!(devices[1].is_destroyed());
+}
+
+#[test]
 fn delete_is_addressed_before_mailbox_id_is_wiped() {
     let mut devices = trio();
     let frame = certify(&mut devices, b"\x01hi");

@@ -5,6 +5,10 @@ members = [
     "keymorph-nist",
     "keymorph-analyzer",
     "keymorph-visualizer",
+    "keymorph-store",
+    "keymorph-bootstrap",
+    "keymorph-relay",
+    "keymorph-ffi",
 ]
 
 [workspace.package]

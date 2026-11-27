@@ -1,14 +1,20 @@
 //! Record one SP 800-22 run of a successor pad and one of the 2015 fixture.
 //!
-//! `pass_recorded` is true only when `run_suite` says so. This binary does not
-//! edit a failing p-value and does not treat a skip as a pass.
+//! The default sample is 1000 sequences of 2^20 bits. That is long enough for
+//! the spectral, universal, and excursion procedures, and long enough that the
+//! template partitions are not decided by one sequence. `pass_recorded` is
+//! true only when every partition passes the suite's proportion and uniformity
+//! rule. This binary does not edit a failing p-value and does not treat a
+//! skip as a pass.
+//!
+//! `KEYMORPH_NIST_SEQUENCES` and `KEYMORPH_NIST_BITS` override the sample.
+//! `KEYMORPH_NIST_SUCCESSOR_ONLY=1` skips the fixture directory.
 
 use std::fs;
 use std::path::Path;
 
-use keymorph_core::map::{Agent, Rule, RuleSet, State, N};
-use keymorph_core::pad;
-use keymorph_nist::{run_suite, SuiteReport};
+use keymorph_core::map::{evolve_factor0, kappa, Agent, Rule, RuleSet, State, N};
+use keymorph_nist::{Assessment, SuiteReport, APEN_M, BLOCK_M, LINEAR_M, SERIAL_M, TEMPLATE_M};
 use rand_core::{CryptoRng, RngCore};
 
 struct OsEntropy;
@@ -36,27 +42,73 @@ impl RngCore for OsEntropy {
 impl CryptoRng for OsEntropy {}
 
 fn main() {
+    let sequences = std::env::var("KEYMORPH_NIST_SEQUENCES")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1000);
+    let bits = std::env::var("KEYMORPH_NIST_BITS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1_048_576usize);
+    let successor_only = std::env::var("KEYMORPH_NIST_SUCCESSOR_ONLY").ok().as_deref() == Some("1");
+    let fixture_only = std::env::var("KEYMORPH_NIST_FIXTURE_ONLY").ok().as_deref() == Some("1");
+    if bits == 0 || bits % 8 != 0 || sequences == 0 || !bits.is_power_of_two() {
+        eprintln!("sample length must be a positive power of two, in bits");
+        std::process::exit(2);
+    }
+    let bytes = bits / 8;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("runs");
-    let mut rng = OsEntropy;
-    let successor = State::generate(&mut rng);
-    let successor_pad = pad(&successor, 25_000);
-    write_run(
-        &root.join("successor"),
-        "OsRng full state, Definition 7 pad. Not a 32-byte seed.",
-        "The 2015 Rijndael ciphertext and Stream_Java are not this sample.",
-        run_suite(successor_pad.as_slice(), 20),
-    );
-
+    if !fixture_only {
+        let mut rng = OsEntropy;
+        let successor = State::generate(&mut rng);
+        eprintln!("successor pad: {sequences} x {bits} bits, N={N}");
+        let report = assess_walk(&successor, bytes, sequences);
+        write_run(
+            &root.join("successor"),
+            &format!(
+                "OsRng full state, N={N}, 256 rule sets, impacts ±1..=32, delays 0..=4. Definition 7 pad. Not a 32-byte seed. {sequences} sequences of {bits} bits. block M={BLOCK_M}, template m={TEMPLATE_M} (148), serial m={SERIAL_M}, approximate entropy m={APEN_M}, linear M={LINEAR_M}."
+            ),
+            "The 2015 Rijndael ciphertext and Stream_Java are not this sample.",
+            report,
+        );
+        if successor_only {
+            return;
+        }
+    }
     let fixture = include_bytes!("../../keymorph-core/tests/fixtures/km-java-state.bin");
     let mut off = 4usize;
     let java = read_java_state(fixture, &mut off);
-    let fixture_pad = pad(&java, 25_000);
+    eprintln!("fixture pad: {sequences} x {bits} bits");
+    let report = assess_walk(&java, bytes, sequences);
     write_run(
         &root.join("fixture-2015"),
         "kappa of factor-0 walks of the Random(1) Java state. Not Rijndael. Not a stored 2015 p-value.",
         "A pass here would not license a sentence about the successor, and the reverse is also not a license.",
-        run_suite(fixture_pad.as_slice(), 20),
+        report,
     );
+}
+
+fn assess_walk(state: &State, bytes: usize, sequences: usize) -> SuiteReport {
+    let mut clone = state.clone();
+    let mut assessment = Assessment::new();
+    let mut batch = Vec::new();
+    for seq in 0..sequences {
+        let mut buf = Vec::with_capacity(bytes);
+        while buf.len() < bytes {
+            let block = kappa(&clone);
+            let need = bytes - buf.len();
+            let take = need.min(N);
+            buf.extend_from_slice(&block[..take]);
+            evolve_factor0(&mut clone);
+        }
+        batch.push(buf);
+        if batch.len() == 4 || seq + 1 == sequences {
+            assessment.add_bytes(&batch).expect("sequence bytes");
+            batch.clear();
+            eprintln!("assessed {}/{sequences}", seq + 1);
+        }
+    }
+    assessment.finish()
 }
 
 fn write_run(dir: &Path, generator: &str, note: &str, report: SuiteReport) {
@@ -79,7 +131,7 @@ fn write_run(dir: &Path, generator: &str, note: &str, report: SuiteReport) {
         ));
     }
     let body = format!(
-        "{{\n  \"pass_recorded\": {},\n  \"generator\": \"{}\",\n  \"commit\": \"recorded with this tree\",\n  \"bits\": {},\n  \"sequences\": {},\n  \"note\": \"{}\",\n  \"reason\": \"A skipped SP 800-22 test fails the record. This is not a NIST pass unless pass_recorded is true.\",\n  \"tests\": [\n{tests}\n  ]\n}}\n",
+        "{{\n  \"pass_recorded\": {},\n  \"generator\": \"{}\",\n  \"commit\": \"recorded with this tree\",\n  \"bits\": {},\n  \"sequences\": {},\n  \"significance\": 0.01,\n  \"uniformity_floor\": 0.0001,\n  \"note\": \"{}\",\n  \"reason\": \"A skipped SP 800-22 test fails the record. This is not a NIST pass unless pass_recorded is true.\",\n  \"tests\": [\n{tests}\n  ]\n}}\n",
         report.pass_recorded,
         json_escape(generator),
         report.bits,
@@ -88,11 +140,19 @@ fn write_run(dir: &Path, generator: &str, note: &str, report: SuiteReport) {
     );
     let path = dir.join("result.json");
     fs::write(&path, body).unwrap();
-    println!(
-        "{} pass_recorded={}",
-        path.display(),
-        report.pass_recorded
-    );
+    println!("{} pass_recorded={}", path.display(), report.pass_recorded);
+    for test in &report.tests {
+        println!(
+            "  {} passed={} applicable={} p={} {}",
+            test.name,
+            test.passed,
+            test.applicable,
+            test.p_value
+                .map(|p| format!("{p:.6}"))
+                .unwrap_or_else(|| "none".to_string()),
+            test.detail
+        );
+    }
 }
 
 fn json_escape(text: &str) -> String {

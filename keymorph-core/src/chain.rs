@@ -518,6 +518,22 @@ impl Device {
         self.wipe_local();
     }
 
+    /// Local destroy. If this device is the holder, a `0x04` proposal is
+    /// queued and returned. The caller sends it. This function does not wait
+    /// for the other members. The relay delete uses the mailbox id, then the
+    /// id is wiped.
+    pub fn kill_switch(&mut self, relay: &mut RecordingRelay) -> Option<Vec<u8>> {
+        let proposal = if !self.chain.destroyed && self.chain.holder == Some(self.index) {
+            self.propose(&[0x04]).ok()
+        } else {
+            None
+        };
+        let id = self.mailbox_id;
+        relay.delete(id);
+        self.wipe_local();
+        proposal
+    }
+
     pub fn ingest_mailbox(&mut self, bytes: &[u8]) -> ApplyOutcome {
         // A state encoding is not a frame. Parsing it must not install a state.
         self.apply_frame(bytes)

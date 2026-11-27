@@ -1,0 +1,18 @@
+[package]
+name = "keymorph-relay"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TLS mailbox. Opaque blobs, one ciphertext per slot, delete by mailbox id."
+publish = false
+
+[dependencies]
+keymorph-core = { path = "../keymorph-core" }
+rustls = { version = "=0.23.20", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "=2.2.0"
+sha2 = "=0.10.8"
+
+[[bin]]
+name = "keymorph-relay"
+path = "src/main.rs"

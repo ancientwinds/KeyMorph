@@ -1,0 +1,385 @@
+//! TLS mailbox. The body is opaque. The relay does not parse a frame and
+//! does not learn a plaintext. A slot keeps one ciphertext hash. A second
+//! hash is refused. Delete is addressed by mailbox id.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
+
+const MAX_BODY: usize = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Slot {
+    cipher_hash: [u8; 32],
+    body: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Directory {
+    slots: BTreeMap<([u8; 16], [u8; 32]), Slot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayError {
+    Conflict,
+    Missing,
+    TooLarge,
+    Bad,
+}
+
+impl Directory {
+    pub fn put(
+        &mut self,
+        mailbox: [u8; 16],
+        slot: [u8; 32],
+        cipher_hash: [u8; 32],
+        body: Vec<u8>,
+    ) -> Result<(), RelayError> {
+        if body.len() > MAX_BODY {
+            return Err(RelayError::TooLarge);
+        }
+        let key = (mailbox, slot);
+        if let Some(existing) = self.slots.get(&key) {
+            if existing.cipher_hash != cipher_hash {
+                return Err(RelayError::Conflict);
+            }
+            if body.len() < existing.body.len() {
+                return Ok(());
+            }
+        }
+        self.slots.insert(key, Slot { cipher_hash, body });
+        Ok(())
+    }
+
+    pub fn get(&self, mailbox: [u8; 16], slot: [u8; 32]) -> Result<&[u8], RelayError> {
+        self.slots
+            .get(&(mailbox, slot))
+            .map(|slot| slot.body.as_slice())
+            .ok_or(RelayError::Missing)
+    }
+
+    pub fn delete_mailbox(&mut self, mailbox: [u8; 16]) -> usize {
+        let before = self.slots.len();
+        self.slots.retain(|(id, _), _| *id != mailbox);
+        before - self.slots.len()
+    }
+}
+
+pub struct Identity {
+    pub cert_der: Vec<u8>,
+    pub pin: [u8; 32],
+    server: Arc<ServerConfig>,
+}
+
+pub fn dev_identity() -> Identity {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(format!("keymorph-relay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let key_path = dir.join("key.pem");
+    let cert_path = dir.join("cert.pem");
+    let pkcs8_path = dir.join("key.pk8.pem");
+    let cert_status = std::process::Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&cert_path)
+        .args(["-days", "1", "-nodes", "-subj", "/CN=localhost"])
+        .status()
+        .expect("openssl");
+    assert!(cert_status.success(), "openssl req");
+    let key_status = std::process::Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&pkcs8_path)
+        .status()
+        .expect("openssl pkcs8");
+    assert!(key_status.success(), "openssl pkcs8");
+    let cert_pem = std::fs::read(&cert_path).expect("cert");
+    let key_pem = std::fs::read(&pkcs8_path).expect("key");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cert_reader = std::io::Cursor::new(&cert_pem);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("cert pem")
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let mut key_reader = std::io::Cursor::new(&key_pem);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .expect("key pem")
+        .expect("key present");
+    let cert_der = certs[0].as_ref().to_vec();
+    let pin = sha256(&cert_der);
+    let server = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    Identity {
+        cert_der,
+        pin,
+        server: Arc::new(server),
+    }
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let dig = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&dig);
+    out
+}
+
+pub fn listen(listener: TcpListener, identity: &Identity, directory: Arc<Mutex<Directory>>) {
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let _ = handle(stream, &identity.server, &directory);
+    }
+}
+
+fn handle(stream: TcpStream, config: &Arc<ServerConfig>, directory: &Arc<Mutex<Directory>>) -> Result<(), RelayError> {
+    let conn = ServerConnection::new(Arc::clone(config)).map_err(|_| RelayError::Bad)?;
+    let mut tls = StreamOwned::new(conn, stream);
+    let response = match read_request(&mut tls) {
+        Ok(request) => dispatch(directory, request),
+        Err(err) => Response { status: status_byte(err), body: Vec::new() },
+    };
+    write_response(&mut tls, &response).map_err(|_| RelayError::Bad)
+}
+
+struct Request {
+    op: u8,
+    mailbox: [u8; 16],
+    slot: [u8; 32],
+    cipher_hash: [u8; 32],
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u8,
+    body: Vec<u8>,
+}
+
+fn dispatch(directory: &Arc<Mutex<Directory>>, request: Request) -> Response {
+    let mut dir = directory.lock().unwrap_or_else(|poison| poison.into_inner());
+    match request.op {
+        1 => match dir.put(request.mailbox, request.slot, request.cipher_hash, request.body) {
+            Ok(()) => Response { status: 0, body: Vec::new() },
+            Err(err) => Response { status: status_byte(err), body: Vec::new() },
+        },
+        2 => match dir.get(request.mailbox, request.slot) {
+            Ok(body) => Response { status: 0, body: body.to_vec() },
+            Err(err) => Response { status: status_byte(err), body: Vec::new() },
+        },
+        3 => {
+            dir.delete_mailbox(request.mailbox);
+            Response { status: 0, body: Vec::new() }
+        }
+        _ => Response { status: status_byte(RelayError::Bad), body: Vec::new() },
+    }
+}
+
+fn status_byte(err: RelayError) -> u8 {
+    match err {
+        RelayError::Conflict => 2,
+        RelayError::Missing => 1,
+        RelayError::TooLarge | RelayError::Bad => 3,
+    }
+}
+
+fn read_exact(stream: &mut impl Read, buf: &mut [u8]) -> Result<(), RelayError> {
+    stream.read_exact(buf).map_err(|_| RelayError::Bad)
+}
+
+fn read_request(stream: &mut impl Read) -> Result<Request, RelayError> {
+    let mut op = [0u8; 1];
+    read_exact(stream, &mut op)?;
+    let mut mailbox = [0u8; 16];
+    let mut slot = [0u8; 32];
+    let mut cipher_hash = [0u8; 32];
+    let mut len_buf = [0u8; 4];
+    read_exact(stream, &mut mailbox)?;
+    read_exact(stream, &mut slot)?;
+    read_exact(stream, &mut cipher_hash)?;
+    read_exact(stream, &mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_BODY {
+        return Err(RelayError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        read_exact(stream, &mut body)?;
+    }
+    Ok(Request {
+        op: op[0],
+        mailbox,
+        slot,
+        cipher_hash,
+        body,
+    })
+}
+
+fn write_response(stream: &mut impl Write, response: &Response) -> Result<(), RelayError> {
+    stream.write_all(&[response.status]).map_err(|_| RelayError::Bad)?;
+    let len = u32::try_from(response.body.len()).map_err(|_| RelayError::TooLarge)?;
+    stream.write_all(&len.to_be_bytes()).map_err(|_| RelayError::Bad)?;
+    stream.write_all(&response.body).map_err(|_| RelayError::Bad)?;
+    stream.flush().map_err(|_| RelayError::Bad)
+}
+
+#[derive(Debug)]
+struct Pin([u8; 32]);
+
+impl rustls::client::danger::ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if sha256(end_entity.as_ref()) == self.0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("pin mismatch".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn client_config(pin: [u8; 32]) -> ClientConfig {
+    let mut config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pin(pin)))
+        .with_no_client_auth();
+    config.enable_sni = false;
+    config
+}
+
+pub fn roundtrip(address: &str, pin: [u8; 32], request: &[u8]) -> Result<Vec<u8>, RelayError> {
+    let tcp = TcpStream::connect(address).map_err(|_| RelayError::Bad)?;
+    let name = ServerName::try_from("localhost").map_err(|_| RelayError::Bad)?;
+    let conn = ClientConnection::new(Arc::new(client_config(pin)), name).map_err(|_| RelayError::Bad)?;
+    let mut tls = StreamOwned::new(conn, tcp);
+    tls.write_all(request).map_err(|_| RelayError::Bad)?;
+    tls.flush().map_err(|_| RelayError::Bad)?;
+    let mut status = [0u8; 1];
+    tls.read_exact(&mut status).map_err(|_| RelayError::Bad)?;
+    let mut len_buf = [0u8; 4];
+    tls.read_exact(&mut len_buf).map_err(|_| RelayError::Bad)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_BODY {
+        return Err(RelayError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        tls.read_exact(&mut body).map_err(|_| RelayError::Bad)?;
+    }
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(status[0]);
+    out.extend_from_slice(&len_buf);
+    out.extend(body);
+    Ok(out)
+}
+
+pub fn encode_put(mailbox: [u8; 16], slot: [u8; 32], cipher_hash: [u8; 32], body: &[u8]) -> Vec<u8> {
+    encode(1, mailbox, slot, cipher_hash, body)
+}
+
+pub fn encode_get(mailbox: [u8; 16], slot: [u8; 32]) -> Vec<u8> {
+    encode(2, mailbox, slot, [0u8; 32], &[])
+}
+
+pub fn encode_delete(mailbox: [u8; 16]) -> Vec<u8> {
+    encode(3, mailbox, [0u8; 32], [0u8; 32], &[])
+}
+
+fn encode(op: u8, mailbox: [u8; 16], slot: [u8; 32], cipher_hash: [u8; 32], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 16 + 32 + 32 + 4 + body.len());
+    out.push(op);
+    out.extend_from_slice(&mailbox);
+    out.extend_from_slice(&slot);
+    out.extend_from_slice(&cipher_hash);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn one_ciphertext_per_slot_and_delete_by_mailbox() {
+        let mut dir = Directory::default();
+        let mailbox = [1u8; 16];
+        let slot = [2u8; 32];
+        let hash = [3u8; 32];
+        dir.put(mailbox, slot, hash, b"cipher".to_vec()).unwrap();
+        assert_eq!(
+            dir.put(mailbox, slot, [4u8; 32], b"other".to_vec()),
+            Err(RelayError::Conflict)
+        );
+        assert_eq!(dir.get(mailbox, slot).unwrap(), b"cipher");
+        dir.put(mailbox, slot, hash, b"cipher-plus-sig".to_vec()).unwrap();
+        assert_eq!(dir.get(mailbox, slot).unwrap(), b"cipher-plus-sig");
+        assert_eq!(dir.delete_mailbox(mailbox), 1);
+        assert_eq!(dir.get(mailbox, slot), Err(RelayError::Missing));
+    }
+
+    #[test]
+    fn tls_put_get_and_a_wrong_pin_fails() {
+        let identity = dev_identity();
+        let directory = Arc::new(Mutex::new(Directory::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let config = Arc::clone(&identity.server);
+        let dir = Arc::clone(&directory);
+        thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle(stream, &config, &dir).ok();
+                }
+            }
+        });
+        let mailbox = [9u8; 16];
+        let slot = [8u8; 32];
+        let hash = [7u8; 32];
+        let response = roundtrip(&address, identity.pin, &encode_put(mailbox, slot, hash, b"opaque")).unwrap();
+        assert_eq!(response[0], 0);
+        let response = roundtrip(&address, identity.pin, &encode_get(mailbox, slot)).unwrap();
+        assert_eq!(response[0], 0);
+        assert!(response.ends_with(b"opaque"));
+        assert!(roundtrip(&address, [0u8; 32], &encode_get(mailbox, slot)).is_err());
+    }
+}

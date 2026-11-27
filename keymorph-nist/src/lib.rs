@@ -1,11 +1,39 @@
 //! SP 800-22 Rev 1a decision harness.
 //!
-//! A missing test, an empty bit string, or a legacy `BITS_NEEDED = 0` excursion
-//! runner fails the process. This crate records what it actually ran. It does
-//! not turn a skipped test into a pass.
+//! A missing test, an empty bit string, a sequence too short for a procedure,
+//! or a legacy `BITS_NEEDED = 0` excursion runner fails the process. Every
+//! partition of a multi-p-value test (templates, serial, cumulative sums,
+//! excursions) has to pass the same proportion and uniformity rule.
+//! `pass_recorded` is true only when that happened. This crate does not turn
+//! a skipped test into a pass.
+
+mod math;
+mod sp800;
+
+use std::thread;
+
+pub use sp800::{read_sequence, template_count, Reading, APEN_M, BLOCK_M, LINEAR_M, SERIAL_M, TEMPLATE_M};
 
 pub const SIGNIFICANCE: f64 = 0.01;
 pub const UNIFORMITY_FLOOR: f64 = 0.0001;
+
+pub const PROCEDURES: [&str; 15] = [
+    "frequency",
+    "block_frequency",
+    "runs",
+    "longest_run",
+    "rank",
+    "spectral",
+    "non_overlapping_template",
+    "overlapping_template",
+    "universal",
+    "linear_complexity",
+    "serial",
+    "approximate_entropy",
+    "cumulative_sums",
+    "random_excursions",
+    "random_excursions_variant",
+];
 
 #[derive(Clone, Debug)]
 pub struct SequenceReport {
@@ -50,7 +78,7 @@ fn proportion_threshold(sequences: usize) -> f64 {
 }
 
 fn chi_uniform(p_values: &[f64]) -> f64 {
-    if p_values.is_empty() {
+    if p_values.len() < 10 {
         return 0.0;
     }
     let mut bins = [0usize; 10];
@@ -67,160 +95,11 @@ fn chi_uniform(p_values: &[f64]) -> f64 {
         let diff = count as f64 - expected;
         chi += diff * diff / expected;
     }
-    // Survival function of chi-square with 9 degrees of freedom, series form.
-    gamma_q(4.5, chi / 2.0)
+    math::gamma_q(4.5, chi / 2.0)
 }
 
-fn ln_gamma(a: f64) -> f64 {
-    // Γ(9/2) = 105/16 * sqrt(π). The uniformity test uses a = 4.5 only.
-    if (a - 4.5).abs() < 1e-9 {
-        return (105.0_f64 / 16.0).ln() + 0.5 * std::f64::consts::PI.ln();
-    }
-    // Lanczos approximation, sufficient for the integer shapes this file does not currently need.
-    let cof = [
-        676.5203681218851,
-        -1259.1392167224028,
-        771.3234287776531,
-        -176.6150291621406,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984369578019572e-6,
-        1.5056327351493116e-7,
-    ];
-    let mut x = a;
-    let mut tmp = a + 6.5;
-    tmp = (x + 0.5) * tmp.ln() - tmp;
-    let mut ser = 0.9999999999998099;
-    for c in cof {
-        x += 1.0;
-        ser += c / x;
-    }
-    tmp + (std::f64::consts::TAU.sqrt() * ser / a).ln()
-}
-
-fn igam_series(a: f64, x: f64) -> f64 {
-    let mut ap = a;
-    let mut sum = 1.0 / a;
-    let mut del = sum;
-    for _ in 0..400 {
-        ap += 1.0;
-        del *= x / ap;
-        sum += del;
-        if del.abs() < sum.abs() * 1e-14 {
-            break;
-        }
-    }
-    sum * (-x + a * x.ln() - ln_gamma(a)).exp()
-}
-
-fn igamc_continued_fraction(a: f64, x: f64) -> f64 {
-    let mut b = x + 1.0 - a;
-    let mut c = 1.0 / 1e-30;
-    let mut d = 1.0 / b;
-    let mut h = d;
-    for i in 1..400 {
-        let an = -(i as f64) * (i as f64 - a);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < 1e-30 {
-            d = 1e-30;
-        }
-        c = b + an / c;
-        if c.abs() < 1e-30 {
-            c = 1e-30;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < 1e-12 {
-            break;
-        }
-    }
-    h * (-x + a * x.ln() - ln_gamma(a)).exp()
-}
-
-/// Upper regularized gamma Q(a, x). Uniformity uses a = 4.5 (chi-square, 9 df).
-fn gamma_q(a: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 1.0;
-    }
-    let q = if x < a + 1.0 {
-        1.0 - igam_series(a, x)
-    } else {
-        igamc_continued_fraction(a, x)
-    };
-    q.clamp(0.0, 1.0)
-}
-
-fn erfc_approx(x: f64) -> f64 {
-    // Abramowitz and Stegun 7.1.26.
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let p = t
-        * (0.254829592
-            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let y = p * (-x * x).exp();
-    if x >= 0.0 {
-        y
-    } else {
-        2.0 - y
-    }
-}
-
-pub fn monobit(bits: &[u8]) -> SequenceReport {
-    if bits.is_empty() {
-        return fail("frequency", "empty bit string");
-    }
-    let ones = bits.iter().filter(|b| **b == 1).count() as f64;
-    let zeros = bits.len() as f64 - ones;
-    let s = (ones - zeros).abs() / (bits.len() as f64).sqrt();
-    let p = erfc_approx(s / 2.0_f64.sqrt());
-    report("frequency", p, true)
-}
-
-pub fn runs(bits: &[u8]) -> SequenceReport {
-    if bits.len() < 100 {
-        return fail("runs", "fewer than 100 bits");
-    }
-    let n = bits.len() as f64;
-    let pi = bits.iter().filter(|b| **b == 1).count() as f64 / n;
-    let tau = 2.0 / n.sqrt();
-    if (pi - 0.5).abs() >= tau {
-        return report("runs", 0.0, true);
-    }
-    let mut v = 1.0;
-    for pair in bits.windows(2) {
-        if pair[0] != pair[1] {
-            v += 1.0;
-        }
-    }
-    let num = (v - 2.0 * n * pi * (1.0 - pi)).abs();
-    let den = 2.0 * (2.0 * n).sqrt() * pi * (1.0 - pi);
-    report("runs", erfc_approx(num / den), true)
-}
-
-fn report(name: &str, p: f64, applicable: bool) -> SequenceReport {
-    SequenceReport {
-        name: name.to_string(),
-        p_value: Some(p),
-        passed: applicable && p >= SIGNIFICANCE,
-        applicable,
-        detail: String::new(),
-    }
-}
-
-fn fail(name: &str, detail: &str) -> SequenceReport {
-    SequenceReport {
-        name: name.to_string(),
-        p_value: None,
-        passed: false,
-        applicable: false,
-        detail: detail.to_string(),
-    }
-}
-
-/// Run the tests this build implements. Any test not executed is a failure.
-/// `pass_recorded` is true only when every executed decision passed and no
-/// test was skipped. Callers must not treat a false record as a NIST pass.
+/// Assess equal-length slices of one buffer. Short slices fail the record
+/// because the procedures that need a longer input are not executed.
 pub fn run_suite(bytes: &[u8], sequences: usize) -> SuiteReport {
     let bits = bits_msb(bytes);
     if bits.is_empty() || sequences == 0 {
@@ -240,73 +119,170 @@ pub fn run_suite(bytes: &[u8], sequences: usize) -> SuiteReport {
             pass_recorded: false,
         };
     }
-    let mut tests = Vec::new();
-    for (name, func) in [
-        ("frequency", monobit as fn(&[u8]) -> SequenceReport),
-        ("runs", runs),
-    ] {
-        let mut p_values = Vec::new();
-        let mut applicable = 0usize;
-        let mut passed = 0usize;
-        for seq in 0..sequences {
-            let slice = &bits[seq * width..(seq + 1) * width];
-            let result = func(slice);
-            if result.applicable {
-                applicable += 1;
-                if result.passed {
-                    passed += 1;
-                }
-                if let Some(p) = result.p_value {
-                    p_values.push(p);
-                }
-            }
+    let slices: Vec<&[u8]> = (0..sequences)
+        .map(|seq| &bits[seq * width..(seq + 1) * width])
+        .collect();
+    decide(&slices)
+}
+
+/// Assess one byte string per sequence. The bits of each string are MSB first.
+pub fn assess_byte_sequences(sequences: &[Vec<u8>]) -> SuiteReport {
+    let mut assessment = Assessment::new();
+    if assessment.add_bytes(sequences).is_err() {
+        return SuiteReport {
+            bits: 0,
+            sequences: sequences.len(),
+            tests: vec![fail("suite", "empty input")],
+            pass_recorded: false,
+        };
+    }
+    assessment.finish()
+}
+
+/// Accumulates sequence readings so a long pad can be dropped as it is read.
+pub struct Assessment {
+    readings: Vec<Vec<sp800::Reading>>,
+    bits: usize,
+}
+
+impl Assessment {
+    pub fn new() -> Self {
+        Self {
+            readings: Vec::new(),
+            bits: 0,
         }
-        if applicable == 0 {
-            tests.push(fail(name, "every sequence was inapplicable"));
+    }
+
+    pub fn add_bytes(&mut self, sequences: &[Vec<u8>]) -> Result<(), ()> {
+        if sequences.is_empty() || sequences.iter().any(|seq| seq.is_empty()) {
+            return Err(());
+        }
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(sequences.len());
+        let mut batch = Vec::with_capacity(sequences.len());
+        batch.resize_with(sequences.len(), Vec::new);
+        thread::scope(|scope| {
+            let span = (sequences.len() + workers - 1) / workers;
+            let mut offset = 0;
+            for slot in batch.chunks_mut(span) {
+                let bytes = &sequences[offset..offset + slot.len()];
+                offset += slot.len();
+                scope.spawn(move || {
+                    for (slot, bytes) in slot.iter_mut().zip(bytes.iter()) {
+                        let bits = bits_msb(bytes);
+                        *slot = sp800::read_sequence(&bits);
+                    }
+                });
+            }
+        });
+        self.bits += sequences.iter().map(|seq| seq.len() * 8).sum::<usize>();
+        self.readings.extend(batch);
+        Ok(())
+    }
+
+    pub fn finish(self) -> SuiteReport {
+        decide_readings(&self.readings, self.bits)
+    }
+}
+
+fn decide(slices: &[&[u8]]) -> SuiteReport {
+    let readings: Vec<Vec<sp800::Reading>> = slices.iter().map(|bits| sp800::read_sequence(bits)).collect();
+    let bits = slices.iter().map(|bits| bits.len()).sum();
+    decide_readings(&readings, bits)
+}
+
+fn decide_readings(readings: &[Vec<sp800::Reading>], bits: usize) -> SuiteReport {
+    if readings.is_empty() || readings.iter().any(|row| row.len() != PROCEDURES.len()) {
+        return SuiteReport {
+            bits,
+            sequences: readings.len(),
+            tests: vec![fail("suite", "a sequence did not return every procedure")],
+            pass_recorded: false,
+        };
+    }
+    let mut tests = Vec::with_capacity(PROCEDURES.len());
+    for (index, name) in PROCEDURES.iter().enumerate() {
+        let column_count = readings[0][index].columns.len();
+        let unavailable = readings.iter().find_map(|row| row[index].unavailable);
+        if readings.iter().any(|row| row[index].name != *name) {
+            tests.push(fail(name, "procedure name mismatch"));
             continue;
         }
-        let proportion = passed as f64 / applicable as f64;
-        let proportion_ok = proportion >= proportion_threshold(applicable);
-        let uniformity = chi_uniform(&p_values);
-        let uniformity_ok = uniformity >= UNIFORMITY_FLOOR;
+        if let Some(why) = unavailable {
+            tests.push(fail(name, why));
+            continue;
+        }
+        if readings.iter().any(|row| row[index].unavailable.is_some()) {
+            tests.push(fail(name, "procedure unavailable on a sequence"));
+            continue;
+        }
+        if column_count == 0 {
+            tests.push(fail(name, "procedure produced no partition"));
+            continue;
+        }
+        if readings.iter().any(|row| row[index].columns.len() != column_count) {
+            tests.push(fail(name, "partition count changed between sequences"));
+            continue;
+        }
+        let mut failed_partitions = 0usize;
+        let mut min_proportion: f64 = 1.0;
+        let mut min_uniformity: f64 = 1.0;
+        let mut saw_uniformity = false;
+        for column in 0..column_count {
+            let p_values: Vec<f64> = readings
+                .iter()
+                .filter_map(|row| row[index].columns[column])
+                .collect();
+            if p_values.is_empty() {
+                failed_partitions += 1;
+                min_proportion = 0.0;
+                min_uniformity = 0.0;
+                saw_uniformity = true;
+                continue;
+            }
+            let passed = p_values.iter().filter(|p| **p >= SIGNIFICANCE).count();
+            let proportion = passed as f64 / p_values.len() as f64;
+            let proportion_ok = p_values.len() >= 10 && proportion >= proportion_threshold(p_values.len());
+            let uniformity = chi_uniform(&p_values);
+            let uniformity_ok = p_values.len() >= 10 && uniformity >= UNIFORMITY_FLOOR;
+            if !proportion_ok || !uniformity_ok {
+                failed_partitions += 1;
+            }
+            min_proportion = min_proportion.min(proportion);
+            min_uniformity = min_uniformity.min(uniformity);
+            saw_uniformity = true;
+        }
+        let _ = saw_uniformity;
         tests.push(SequenceReport {
-            name: name.to_string(),
-            p_value: Some(uniformity),
-            passed: proportion_ok && uniformity_ok,
+            name: (*name).to_string(),
+            p_value: Some(min_uniformity),
+            passed: failed_partitions == 0,
             applicable: true,
-            detail: format!("proportion={proportion:.4} uniformity={uniformity:.6}"),
+            detail: format!(
+                "proportion={min_proportion:.4} uniformity={min_uniformity:.6} partitions={column_count} failed={failed_partitions}"
+            ),
         });
     }
-    // The other thirteen SP 800-22 tests are not executed by this function.
-    // Leaving them out is a skip, and a skip fails the record.
-    const REQUIRED: [&str; 15] = [
-        "frequency",
-        "block_frequency",
-        "runs",
-        "longest_run",
-        "rank",
-        "spectral",
-        "non_overlapping_template",
-        "overlapping_template",
-        "universal",
-        "linear_complexity",
-        "serial",
-        "approximate_entropy",
-        "cumulative_sums",
-        "random_excursions",
-        "random_excursions_variant",
-    ];
-    for name in REQUIRED {
-        if !tests.iter().any(|test| test.name == name) {
-            tests.push(fail(name, "not executed"));
-        }
-    }
-    let pass_recorded = tests.iter().all(|test| test.passed && test.applicable);
+    let pass_recorded = tests.len() == PROCEDURES.len()
+        && tests.iter().all(|test| test.passed && test.applicable)
+        && tests.iter().all(|test| PROCEDURES.iter().any(|name| name == &test.name));
     SuiteReport {
-        bits: bits.len(),
-        sequences,
+        bits,
+        sequences: readings.len(),
         tests,
         pass_recorded,
+    }
+}
+
+fn fail(name: &str, detail: &str) -> SequenceReport {
+    SequenceReport {
+        name: name.to_string(),
+        p_value: None,
+        passed: false,
+        applicable: false,
+        detail: detail.to_string(),
     }
 }
 
@@ -326,16 +302,20 @@ mod tests {
     }
 
     #[test]
-    fn chi_square_nine_df_matches_the_five_percent_point() {
-        // chi-square survival at the 0.05 critical value, 9 degrees of freedom.
-        let p = gamma_q(4.5, 16.918977604620448 / 2.0);
-        assert!((p - 0.05).abs() < 1e-3, "{p}");
+    fn short_input_does_not_record_a_pass_and_names_every_procedure() {
+        let report = run_suite(&[0u8; 64], 2);
+        assert!(!report.pass_recorded);
+        assert!(report.tests.iter().all(|test| test.detail != "not executed"));
+        for name in PROCEDURES {
+            assert!(
+                report.tests.iter().any(|test| test.name == name),
+                "missing {name}"
+            );
+        }
     }
 
     #[test]
-    fn skipped_test_fails_the_record() {
-        let report = run_suite(&[0u8; 64], 2);
-        assert!(!report.pass_recorded);
-        assert!(report.tests.iter().any(|test| test.detail == "not executed"));
+    fn template_file_is_the_full_catalog() {
+        assert_eq!(template_count(), 148);
     }
 }
