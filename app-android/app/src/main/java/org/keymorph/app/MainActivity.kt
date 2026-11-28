@@ -19,10 +19,8 @@ import androidx.compose.ui.semantics.semantics
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE,
-        )
+        val secure = conversationWindowFlags()
+        window.setFlags(secure, secure)
         window.decorView.setFilterTouchesWhenObscured(true)
         setContent {
             DisableSelection {
@@ -47,3 +45,6 @@ private fun Conversation(onKill: () -> Unit) {
 fun rejectShare(intentAction: String): Boolean {
     return intentAction == android.content.Intent.ACTION_SEND
 }
+
+/** The flag applied to the conversation window before any content is shown. */
+fun conversationWindowFlags(): Int = WindowManager.LayoutParams.FLAG_SECURE

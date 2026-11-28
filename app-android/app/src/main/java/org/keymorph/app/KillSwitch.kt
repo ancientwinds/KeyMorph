@@ -9,6 +9,14 @@ object KillSwitch {
 
     fun fire(context: Context, deleteMailbox: (ByteArray) -> Unit) {
         Toast.makeText(context, SENTENCE, Toast.LENGTH_LONG).show()
+        destroy(deleteMailbox)
+    }
+
+    /**
+     * One destroy is queued, then the mailbox delete runs while the id is
+     * still the real one. The wipe is inside [DeviceBoundStore.deleteMailboxThenWipe].
+     */
+    fun destroy(deleteMailbox: (ByteArray) -> Unit) {
         DeviceBoundStore.queueDestroy()
         DeviceBoundStore.deleteMailboxThenWipe(deleteMailbox)
     }
