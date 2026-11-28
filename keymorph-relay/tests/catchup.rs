@@ -90,7 +90,7 @@ fn relay_does_not_keep_two_uses_of_one_pad() {
     let mut devices = room();
     let first_plain = b"\x01one";
     let second_plain = b"\x01two";
-    let first = devices[0].propose(first_plain).unwrap();
+    let first = certify(&mut devices, first_plain);
     let second = devices[0].malicious_ciphertext(second_plain).unwrap();
     let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
     let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
@@ -116,7 +116,7 @@ fn pad_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, [u8; 16], [u8; 32]) {
     let mut devices = room();
     let first_plain = b"\x01one";
     let second_plain = b"\x01two";
-    let first = devices[0].propose(first_plain).unwrap();
+    let first = certify(&mut devices, first_plain);
     let second = devices[0].malicious_ciphertext(second_plain).unwrap();
     let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
     let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
@@ -176,7 +176,7 @@ fn relay_rejects_the_second_ciphertext_in_another_mailbox() {
     let mut devices = room();
     let first_plain = b"\x01one";
     let second_plain = b"\x01two";
-    let first = devices[0].propose(first_plain).unwrap();
+    let first = certify(&mut devices, first_plain);
     let second = devices[0].malicious_ciphertext(second_plain).unwrap();
     let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
     let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
@@ -300,7 +300,11 @@ fn incomplete_certificate_cannot_be_followed_by_the_next_counter() {
     dir.set_members(&pubs);
     let mailbox = devices[0].mailbox_id();
     let other = devices[1].mailbox_id();
-    dir.put(mailbox, decoded.parent, sha256(&partial), partial.clone()).unwrap();
+    assert_eq!(
+        dir.put(mailbox, decoded.parent, sha256(&partial), partial.clone()),
+        Err(RelayError::Conflict)
+    );
+    assert!(dir.get(mailbox, decoded.parent).is_err());
     assert_eq!(
         dir.put(other, crafted_frame.parent, sha256(&crafted), crafted.clone()),
         Err(RelayError::Conflict)
@@ -309,7 +313,7 @@ fn incomplete_certificate_cannot_be_followed_by_the_next_counter() {
         dir.put(mailbox, crafted_frame.parent, sha256(&crafted), crafted),
         Err(RelayError::Conflict)
     );
-    assert_eq!(dir.get(mailbox, decoded.parent).unwrap(), partial.as_slice());
+    assert!(dir.get(mailbox, decoded.parent).is_err());
     assert!(dir.get(other, crafted_frame.parent).is_err());
 }
 
@@ -349,7 +353,9 @@ fn running_process_reads_member_keys_from_the_stored_frame() {
 
     let mailbox = devices[0].mailbox_id();
     let other = devices[1].mailbox_id();
-    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 0);
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 2);
+    let missing_partial = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(missing_partial[0], 1);
     assert_eq!(
         put_status(&address, pin, other, early_parent(&early), &early),
         2,
@@ -606,6 +612,56 @@ fn two_key_certificate(
 }
 
 #[test]
+fn running_process_rejects_a_trailer_less_first_body() {
+    let mut devices = room();
+    let certified = certify(&mut devices, b"\x01hello");
+    let frame = keymorph_core::frame::decode(&certified, 2).unwrap();
+    let naked = frame.encode().unwrap();
+    assert!(keymorph_core::frame::member_pubs_in(&naked).is_empty());
+    let mailbox = devices[0].mailbox_id();
+    assert_eq!(mailbox, keymorph_core::frame::mailbox_for(&devices[0].member_pubs(), 0));
+
+    let (address, pin) = listen_on();
+    assert_eq!(put_status(&address, pin, mailbox, frame.parent, &naked), 2);
+    let missing = roundtrip(&address, pin, &encode_get(mailbox, frame.parent)).unwrap();
+    assert_eq!(missing[0], 1);
+    assert_eq!(put_status(&address, pin, mailbox, frame.parent, &certified), 0);
+    let got = roundtrip(&address, pin, &encode_get(mailbox, frame.parent)).unwrap();
+    assert_eq!(&got[5..], certified.as_slice());
+}
+
+#[test]
+fn running_process_rejects_a_one_signature_first_body() {
+    let mut devices = room();
+    let partial = devices[0].propose(b"\x01hello").unwrap();
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    let pubs = devices[0].member_pubs();
+    assert!(!keymorph_core::frame::certificate_complete_pubs(&decoded, &pubs));
+    let mailbox = devices[0].mailbox_id();
+
+    let (address, pin) = listen_on();
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 2);
+    let missing = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(missing[0], 1);
+
+    let certified = devices[1].co_sign(&partial).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&certified, 2).unwrap(),
+        &pubs
+    ));
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &certified), 0);
+
+    let mut repeat = decoded.parent;
+    repeat[0] ^= 0xff;
+    assert_ne!(repeat, decoded.parent);
+    assert_eq!(put_status(&address, pin, mailbox, repeat, &partial), 2);
+    let missing_repeat = roundtrip(&address, pin, &encode_get(mailbox, repeat)).unwrap();
+    assert_eq!(missing_repeat[0], 1);
+    let got = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(&got[5..], certified.as_slice());
+}
+
+#[test]
 fn running_process_rejects_a_fresh_key_on_an_empty_mailbox() {
     let mut devices = room();
     let plain = b"\x01hello";
@@ -805,13 +861,14 @@ fn running_process_rejects_a_fresh_key_on_the_same_ciphertext() {
     )
     .unwrap();
 
+    let certified = devices[1].co_sign(&partial).unwrap();
     let (address, pin) = listen_on();
     let mailbox = devices[0].mailbox_id();
-    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 0);
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &certified), 0);
     assert_eq!(put_status(&address, pin, mailbox, [0x55; 32], &forged), 2);
     assert_eq!(put_status(&address, pin, mailbox, follow_parent, &follow), 2);
     let got = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
-    assert_eq!(&got[5..], partial.as_slice());
+    assert_eq!(&got[5..], certified.as_slice());
     let missing = roundtrip(&address, pin, &encode_get(mailbox, follow_parent)).unwrap();
     assert_eq!(missing[0], 1);
 }

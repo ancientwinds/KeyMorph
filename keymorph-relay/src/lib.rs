@@ -84,7 +84,12 @@ impl Directory {
         let scope_used = self.slots.iter().any(|((stored_mailbox, _), stored)| {
             self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref())
         });
-        if scope_used && !seen && !self.successor_of_complete_certificate(mailbox, &body) {
+        let admits = if !scope_used || seen {
+            self.complete_certificate_for_mailbox(mailbox, &body)
+        } else {
+            self.successor_of_complete_certificate(mailbox, &body)
+        };
+        if !admits {
             return Err(RelayError::Conflict);
         }
         self.slots.insert(
@@ -178,6 +183,25 @@ pub fn dev_identity() -> Identity {
 }
 
 impl Directory {
+    /// An unused scope takes a body only when it is a complete certificate
+    /// for the member set that derives the mailbox. A repeated ciphertext
+    /// has to pass that same check, so a partial frame is not kept.
+    fn complete_certificate_for_mailbox(&self, mailbox: [u8; 16], body: &[u8]) -> bool {
+        use keymorph_core::frame::{
+            certificate_complete_pubs, decode, MAX_MEMBERS, VERSION,
+        };
+        let Ok(frame) = decode(body, MAX_MEMBERS) else {
+            return false;
+        };
+        if frame.version != VERSION {
+            return false;
+        }
+        let pubs = keymorph_core::frame::member_pubs_in(body);
+        pubs.len() >= 2
+            && mailbox_matches(mailbox, &pubs)
+            && certificate_complete_pubs(&frame, &pubs)
+    }
+
     /// A new ciphertext is the next frame only when a stored frame of this
     /// member set verifies as a complete certificate and the new body is a
     /// complete certificate under that same set, its parent is that child
@@ -549,12 +573,60 @@ mod tests {
     use super::*;
     use std::thread;
 
+    fn certified_body() -> (Vec<u8>, [u8; 16]) {
+        use ed25519_dalek::SigningKey;
+        use keymorph_core::frame::{
+            attach_member_pubs, child_hash, mailbox_for, sign_hash, Frame, MemberSig, VERSION,
+        };
+        let keys = [
+            SigningKey::from_bytes(&[2u8; 32]),
+            SigningKey::from_bytes(&[3u8; 32]),
+        ];
+        let pubs = [
+            keys[0].verifying_key().to_bytes(),
+            keys[1].verifying_key().to_bytes(),
+        ];
+        let ciphertext = b"cipher".to_vec();
+        let parent = [7u8; 32];
+        let conv = [4u8; 16];
+        let hash = child_hash(VERSION, &conv, &parent, 0, &ciphertext, &pubs);
+        let body = attach_member_pubs(
+            Frame {
+                version: VERSION,
+                conv,
+                parent,
+                counter: 0,
+                ciphertext,
+                signatures: vec![
+                    MemberSig {
+                        index: 0,
+                        signature: sign_hash(&keys[0], &hash),
+                    },
+                    MemberSig {
+                        index: 1,
+                        signature: sign_hash(&keys[1], &hash),
+                    },
+                ],
+            }
+            .encode()
+            .unwrap(),
+            &pubs,
+        )
+        .unwrap();
+        (body, mailbox_for(&pubs, 0))
+    }
+
     #[test]
     fn one_ciphertext_per_slot_and_delete_by_mailbox() {
         let mut dir = Directory::default();
-        let mailbox = [1u8; 16];
+        let (body, mailbox) = certified_body();
         let slot = [2u8; 32];
-        let body = b"cipher".to_vec();
+        let naked = b"cipher".to_vec();
+        assert_eq!(
+            dir.put(mailbox, slot, sha256(&naked), naked),
+            Err(RelayError::Conflict)
+        );
+        assert!(dir.get(mailbox, slot).is_err());
         let hash = sha256(&body);
         dir.put(mailbox, slot, hash, body.clone()).unwrap();
         assert_eq!(
@@ -567,7 +639,7 @@ mod tests {
             dir.put(mailbox, slot, sha256(&longer), longer),
             Err(RelayError::Conflict)
         );
-        assert_eq!(dir.get(mailbox, slot).unwrap(), b"cipher");
+        assert_eq!(dir.get(mailbox, slot).unwrap(), body.as_slice());
         assert_eq!(dir.delete_mailbox(mailbox), 1);
         assert_eq!(dir.get(mailbox, slot), Err(RelayError::Missing));
     }
@@ -587,15 +659,14 @@ mod tests {
                 }
             }
         });
-        let mailbox = [9u8; 16];
+        let (body, mailbox) = certified_body();
         let slot = [8u8; 32];
-        let body = b"opaque";
-        let hash = sha256(body);
-        let response = roundtrip(&address, identity.pin, &encode_put(mailbox, slot, hash, body)).unwrap();
+        let hash = sha256(&body);
+        let response = roundtrip(&address, identity.pin, &encode_put(mailbox, slot, hash, &body)).unwrap();
         assert_eq!(response[0], 0);
         let response = roundtrip(&address, identity.pin, &encode_get(mailbox, slot)).unwrap();
         assert_eq!(response[0], 0);
-        assert!(response.ends_with(b"opaque"));
+        assert!(response.ends_with(&body));
         assert!(roundtrip(&address, [0u8; 32], &encode_get(mailbox, slot)).is_err());
     }
 }
