@@ -1,13 +1,14 @@
 //! TLS mailbox. A slot stores a body only when the declared hash is the
-//! SHA-256 of those bytes. Distinct ciphertext bytes are refused, including a
-//! lied parent, a raw body, and another mailbox, until a stored frame is a
-//! complete member certificate. The member public keys are the trailer on
-//! that frame. The mailbox id is derived from those keys, so a fresh key
-//! cannot establish the member set by writing first. The one frame that may
-//! follow a stored certificate has that certificate's child hash as its
-//! parent, a counter one greater, and a signature from every member. The same
-//! ciphertext bytes may be stored again. The relay does not recover a
-//! plaintext. Delete is addressed by mailbox id.
+//! SHA-256 of those bytes. One member set has one ciphertext, shared by every
+//! mailbox of that set, including the other member's. A lied parent, a raw
+//! body, and the other mailbox stay inside that set. A different member set
+//! does not occupy it. The member public keys are the trailer on the frame.
+//! The mailbox id is derived from those keys, so a fresh key cannot establish
+//! the member set by writing first. The one frame that may follow a stored
+//! certificate has that certificate's child hash as its parent, a counter one
+//! greater, and a signature from every member. The same ciphertext bytes may
+//! be stored again. The relay does not recover a plaintext. Delete is
+//! addressed by mailbox id.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -72,11 +73,18 @@ impl Directory {
         if incoming_pubs.len() == 1 {
             return Err(RelayError::Conflict);
         }
-        if self.signer_set_changes(&incoming, &incoming_pubs) {
+        let scope = self.member_scope(mailbox, &incoming_pubs);
+        if self.signer_set_changes(mailbox, &incoming, &incoming_pubs) {
             return Err(RelayError::Conflict);
         }
-        let seen = self.slots.values().any(|stored| ciphertext_bytes(&stored.body) == incoming);
-        if !self.slots.is_empty() && !seen && !self.successor_of_complete_certificate(&body) {
+        let seen = self.slots.iter().any(|((stored_mailbox, _), stored)| {
+            self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref())
+                && ciphertext_bytes(&stored.body) == incoming
+        });
+        let scope_used = self.slots.iter().any(|((stored_mailbox, _), stored)| {
+            self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref())
+        });
+        if scope_used && !seen && !self.successor_of_complete_certificate(mailbox, &body) {
             return Err(RelayError::Conflict);
         }
         self.slots.insert(
@@ -170,12 +178,13 @@ pub fn dev_identity() -> Identity {
 }
 
 impl Directory {
-    /// A new ciphertext is the next frame only when a stored frame verifies
-    /// as a complete certificate and the new body is a complete certificate
-    /// under that same member set, its parent is that child hash, and its
-    /// counter is one greater. One signature is not enough. A raw body, a
-    /// lied parent, and a second frame at that same counter are not.
-    fn successor_of_complete_certificate(&self, body: &[u8]) -> bool {
+    /// A new ciphertext is the next frame only when a stored frame of this
+    /// member set verifies as a complete certificate and the new body is a
+    /// complete certificate under that same set, its parent is that child
+    /// hash, and its counter is one greater. One signature is not enough. A
+    /// raw body, a lied parent, and a second frame at that same counter are
+    /// not. Another member set is not this set.
+    fn successor_of_complete_certificate(&self, mailbox: [u8; 16], body: &[u8]) -> bool {
         use keymorph_core::frame::{
             certificate_complete_pubs, decode, MAX_MEMBERS, VERSION,
         };
@@ -185,7 +194,12 @@ impl Directory {
         if incoming.version != VERSION {
             return false;
         }
-        let linked = self.slots.values().any(|stored| {
+        let incoming_pubs = keymorph_core::frame::member_pubs_in(body);
+        let scope = self.member_scope(mailbox, &incoming_pubs);
+        let linked = self.slots.iter().any(|((stored_mailbox, _), stored)| {
+            if !self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref()) {
+                return false;
+            }
             let Ok(frame) = decode(&stored.body, MAX_MEMBERS) else {
                 return false;
             };
@@ -208,7 +222,10 @@ impl Directory {
         if !linked {
             return false;
         }
-        for stored in self.slots.values() {
+        for ((stored_mailbox, _), stored) in &self.slots {
+            if !self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref()) {
+                continue;
+            }
             match decode(&stored.body, MAX_MEMBERS) {
                 Ok(frame) => {
                     if same_step(&frame, &incoming) {
@@ -224,12 +241,62 @@ impl Directory {
         true
     }
 
+    /// The member set this body belongs to. A trailer names it. A raw body
+    /// belongs to the set whose derived mailbox is this address. A mailbox
+    /// with no set of its own is not mixed with the others.
+    fn member_scope(&self, mailbox: [u8; 16], incoming_pubs: &[[u8; 32]]) -> Option<Vec<[u8; 32]>> {
+        if !incoming_pubs.is_empty() {
+            return Some(incoming_pubs.to_vec());
+        }
+        for (_, stored) in &self.slots {
+            let pubs = keymorph_core::frame::member_pubs_in(&stored.body);
+            if !pubs.is_empty() && mailbox_matches(mailbox, &pubs) {
+                return Some(pubs);
+            }
+        }
+        if !self.members.is_empty() && mailbox_matches(mailbox, &self.members) {
+            return Some(self.members.clone());
+        }
+        None
+    }
+
+    /// Same member set, including every mailbox derived from those keys and a
+    /// raw body written to one of them. An unbound mailbox stands alone.
+    fn in_member_scope(
+        &self,
+        stored_mailbox: [u8; 16],
+        stored_body: &[u8],
+        mailbox: [u8; 16],
+        scope: Option<&[[u8; 32]]>,
+    ) -> bool {
+        match scope {
+            Some(pubs) => {
+                let stored_pubs = keymorph_core::frame::member_pubs_in(stored_body);
+                if !stored_pubs.is_empty() {
+                    stored_pubs.as_slice() == pubs
+                } else {
+                    mailbox_matches(stored_mailbox, pubs)
+                }
+            }
+            None => stored_mailbox == mailbox,
+        }
+    }
+
     /// Public keys carried on the stored frame. `set_members` is only the
     /// fallback for a frame that has no trailer.
-    /// A later copy of a ciphertext may not present a different member set.
-    /// That copy would otherwise be a complete certificate for a fresh key.
-    fn signer_set_changes(&self, ciphertext: &[u8], incoming_pubs: &[[u8; 32]]) -> bool {
-        self.slots.values().any(|stored| {
+    /// A later copy of a ciphertext may not present a different member set
+    /// inside this set. Another set's copy is that set's own ciphertext.
+    fn signer_set_changes(
+        &self,
+        mailbox: [u8; 16],
+        ciphertext: &[u8],
+        incoming_pubs: &[[u8; 32]],
+    ) -> bool {
+        let scope = self.member_scope(mailbox, incoming_pubs);
+        self.slots.iter().any(|((stored_mailbox, _), stored)| {
+            if !self.in_member_scope(*stored_mailbox, &stored.body, mailbox, scope.as_deref()) {
+                return false;
+            }
             if ciphertext_bytes(&stored.body) != ciphertext {
                 return false;
             }

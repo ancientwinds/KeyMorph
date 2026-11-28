@@ -561,6 +561,50 @@ fn one_key_certificate(
     .unwrap()
 }
 
+fn two_key_certificate(
+    keys: &[ed25519_dalek::SigningKey; 2],
+    conv: [u8; 16],
+    parent: [u8; 32],
+    counter: u64,
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    let pubs = [
+        keys[0].verifying_key().to_bytes(),
+        keys[1].verifying_key().to_bytes(),
+    ];
+    let hash = keymorph_core::frame::child_hash(
+        keymorph_core::frame::VERSION,
+        &conv,
+        &parent,
+        counter,
+        ciphertext,
+        &pubs,
+    );
+    keymorph_core::frame::attach_member_pubs(
+        keymorph_core::frame::Frame {
+            version: keymorph_core::frame::VERSION,
+            conv,
+            parent,
+            counter,
+            ciphertext: ciphertext.to_vec(),
+            signatures: vec![
+                keymorph_core::frame::MemberSig {
+                    index: 0,
+                    signature: keymorph_core::frame::sign_hash(&keys[0], &hash),
+                },
+                keymorph_core::frame::MemberSig {
+                    index: 1,
+                    signature: keymorph_core::frame::sign_hash(&keys[1], &hash),
+                },
+            ],
+        }
+        .encode()
+        .unwrap(),
+        &pubs,
+    )
+    .unwrap()
+}
+
 #[test]
 fn running_process_rejects_a_fresh_key_on_an_empty_mailbox() {
     let mut devices = room();
@@ -626,6 +670,71 @@ fn running_process_rejects_a_fresh_key_on_an_empty_mailbox() {
     assert_eq!(put_status(&address, pin, mailbox, next_frame.parent, &next), 0);
     let got_next = roundtrip(&address, pin, &encode_get(mailbox, next_frame.parent)).unwrap();
     assert_eq!(&got_next[5..], next.as_slice());
+}
+
+#[test]
+fn running_process_scopes_ciphertext_to_the_member_set() {
+    let mut devices = room();
+    let plain = b"\x01hello";
+    let evil_plain = b"\x01evil!";
+    let partial = devices[0].propose(plain).unwrap();
+    let evil = devices[0].malicious_ciphertext(evil_plain).unwrap();
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    let evil_ct = keymorph_core::frame::decode(&evil, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = decoded.ciphertext.iter().zip(&evil_ct).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = plain.iter().zip(evil_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+
+    let keys = [
+        ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]),
+        ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]),
+    ];
+    let fresh_pubs = [
+        keys[0].verifying_key().to_bytes(),
+        keys[1].verifying_key().to_bytes(),
+    ];
+    let honest_pubs = devices[0].member_pubs();
+    assert_ne!(fresh_pubs.as_slice(), honest_pubs.as_slice());
+    let fresh_mailbox = keymorph_core::frame::mailbox_for(&fresh_pubs, 0);
+    let mailbox = devices[0].mailbox_id();
+    let other = devices[1].mailbox_id();
+    assert_ne!(fresh_mailbox, mailbox);
+    assert_ne!(fresh_mailbox, other);
+    assert_eq!(other, keymorph_core::frame::mailbox_for(&honest_pubs, 1));
+
+    let fresh_cert = two_key_certificate(&keys, decoded.conv, decoded.parent, 0, &decoded.ciphertext);
+    let fresh_frame = keymorph_core::frame::decode(&fresh_cert, 2).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&fresh_frame, &fresh_pubs));
+    let follow_parent = fresh_frame.child_hash(&fresh_pubs);
+    let fresh_follow = two_key_certificate(&keys, decoded.conv, follow_parent, 1, &evil_ct);
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&fresh_follow, 2).unwrap(),
+        &fresh_pubs
+    ));
+
+    let (address, pin) = listen_on();
+    assert_eq!(put_status(&address, pin, fresh_mailbox, decoded.parent, &fresh_cert), 0);
+    assert_eq!(put_status(&address, pin, fresh_mailbox, follow_parent, &fresh_follow), 0);
+    let stored_follow = roundtrip(&address, pin, &encode_get(fresh_mailbox, follow_parent)).unwrap();
+    assert_eq!(&stored_follow[5..], fresh_follow.as_slice());
+
+    let certified = devices[1].co_sign(&partial).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&certified, 2).unwrap(),
+        &honest_pubs
+    ));
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &certified), 0);
+    let got = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(&got[5..], certified.as_slice());
+
+    let evil_parent = keymorph_core::frame::decode(&evil, 2).unwrap().parent;
+    assert_eq!(put_status(&address, pin, other, evil_parent, &evil), 2);
+    let missing = roundtrip(&address, pin, &encode_get(other, evil_parent)).unwrap();
+    assert_eq!(missing[0], 1);
+    assert_eq!(
+        roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap()[5..],
+        certified
+    );
 }
 
 #[test]
