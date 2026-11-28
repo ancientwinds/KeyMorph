@@ -1,9 +1,10 @@
 //! TLS mailbox. A slot stores a body only when the declared hash is the
-//! SHA-256 of those bytes. The directory keeps one ciphertext: a frame's
-//! ciphertext field, or the whole body when the body is not a frame. A
-//! different ciphertext is refused in every mailbox, including a lied parent
-//! and a raw body. The same ciphertext bytes may be stored again. The relay
-//! does not recover a plaintext. Delete is addressed by mailbox id.
+//! SHA-256 of those bytes. Distinct ciphertext bytes are refused, including a
+//! lied parent, a raw body, and another mailbox, until a stored frame is a
+//! complete member certificate. The one frame that may follow it has that
+//! certificate's child hash as its parent and a counter one greater. The same
+//! ciphertext bytes may be stored again. The relay does not recover a
+//! plaintext. Delete is addressed by mailbox id.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -25,6 +26,7 @@ struct Slot {
 #[derive(Default)]
 pub struct Directory {
     slots: BTreeMap<([u8; 16], [u8; 32]), Slot>,
+    members: Vec<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,10 +60,9 @@ impl Directory {
             return Ok(());
         }
         let incoming = ciphertext_bytes(&body);
-        for stored in self.slots.values() {
-            if ciphertext_bytes(&stored.body) != incoming {
-                return Err(RelayError::Conflict);
-            }
+        let seen = self.slots.values().any(|stored| ciphertext_bytes(&stored.body) == incoming);
+        if !self.slots.is_empty() && !seen && !self.successor_of_complete_certificate(&body) {
+            return Err(RelayError::Conflict);
         }
         self.slots.insert(
             key,
@@ -78,6 +79,13 @@ impl Directory {
             .get(&(mailbox, slot))
             .map(|slot| slot.body.as_slice())
             .ok_or(RelayError::Missing)
+    }
+
+    /// Member public keys used to recognize a complete certificate.
+    /// Without them, no frame is complete, and a second ciphertext stays
+    /// `Conflict`.
+    pub fn set_members(&mut self, member_pubs: &[[u8; 32]]) {
+        self.members = member_pubs.to_vec();
     }
 
     pub fn delete_mailbox(&mut self, mailbox: [u8; 16]) -> usize {
@@ -143,6 +151,60 @@ pub fn dev_identity() -> Identity {
         pin,
         server: Arc::new(server),
     }
+}
+
+impl Directory {
+    /// A new ciphertext is the next frame only when a stored frame verifies
+    /// as a complete certificate, the new body is a frame, its parent is that
+    /// certificate's child hash, and its counter is one greater. A raw body,
+    /// a lied parent, and a second frame at that same counter are not.
+    fn successor_of_complete_certificate(&self, body: &[u8]) -> bool {
+        use keymorph_core::frame::{
+            certificate_complete_pubs, decode, MAX_MEMBERS, VERSION,
+        };
+        let Ok(incoming) = decode(body, MAX_MEMBERS) else {
+            return false;
+        };
+        if incoming.version != VERSION || self.members.is_empty() {
+            return false;
+        }
+        let count = self.members.len() as u16;
+        let linked = self.slots.values().any(|stored| {
+            let Ok(frame) = decode(&stored.body, MAX_MEMBERS) else {
+                return false;
+            };
+            if !certificate_complete_pubs(&frame, &self.members) || frame.conv != incoming.conv {
+                return false;
+            }
+            let Some(next) = frame.counter.checked_add(1) else {
+                return false;
+            };
+            incoming.counter == next && incoming.parent == frame.child_hash(count)
+        });
+        if !linked {
+            return false;
+        }
+        for stored in self.slots.values() {
+            match decode(&stored.body, MAX_MEMBERS) {
+                Ok(frame) => {
+                    if same_step(&frame, &incoming) {
+                        return false;
+                    }
+                }
+                Err(_) if ciphertext_bytes(&stored.body) != incoming.ciphertext => {
+                    return false;
+                }
+                Err(_) => {}
+            }
+        }
+        true
+    }
+}
+
+fn same_step(stored: &keymorph_core::frame::Frame, incoming: &keymorph_core::frame::Frame) -> bool {
+    stored.ciphertext != incoming.ciphertext
+        && stored.parent == incoming.parent
+        && stored.counter == incoming.counter
 }
 
 /// Ciphertext bytes this body would retain. A decodable frame contributes

@@ -209,3 +209,20 @@ pub fn certificate_complete(frame: &Frame, members: &[VerifyingKey]) -> bool {
     }
     true
 }
+
+/// `certificate_complete` for the public keys a relay can be given.
+/// An empty list, a key that does not parse, or a partial signature list
+/// is not a certificate.
+pub fn certificate_complete_pubs(frame: &Frame, pubs: &[[u8; 32]]) -> bool {
+    if pubs.is_empty() || pubs.len() > MAX_MEMBERS {
+        return false;
+    }
+    let mut members = Vec::with_capacity(pubs.len());
+    for bytes in pubs {
+        let Ok(key) = VerifyingKey::from_bytes(bytes) else {
+            return false;
+        };
+        members.push(key);
+    }
+    certificate_complete(frame, &members)
+}

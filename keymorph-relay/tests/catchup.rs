@@ -199,3 +199,114 @@ fn relay_rejects_the_second_ciphertext_in_another_mailbox() {
     dir.put(other, parent, sha256(&first), first.clone()).unwrap();
     assert_eq!(dir.get(other, parent).unwrap(), first.as_slice());
 }
+
+#[test]
+fn complete_certificate_can_be_followed_by_the_next_counter() {
+    let mut devices = room();
+    let plain = b"\x01hello";
+    let certified = certify(&mut devices, plain);
+    let evil_plain = b"\x01evil!";
+    let evil = devices[0].malicious_ciphertext(evil_plain).unwrap();
+    let pubs = devices[0].member_pubs();
+    let cert = keymorph_core::frame::decode(&certified, 2).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&cert, &pubs));
+    let evil_ct = keymorph_core::frame::decode(&evil, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = cert.ciphertext.iter().zip(&evil_ct).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = plain.iter().zip(evil_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+
+    assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
+    assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
+    let next = devices[0].propose(b"\x01next").unwrap();
+    let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
+    assert_eq!(next_frame.counter, cert.counter + 1);
+    assert_eq!(next_frame.parent, cert.child_hash(pubs.len() as u16));
+
+    let mut dir = Directory::default();
+    dir.set_members(&pubs);
+    let mailbox = devices[0].mailbox_id();
+    let other = devices[1].mailbox_id();
+    dir.put(mailbox, cert.parent, sha256(&certified), certified.clone()).unwrap();
+    assert_eq!(
+        dir.put(other, cert.parent, sha256(&evil), evil),
+        Err(RelayError::Conflict)
+    );
+    let raw = next_frame.ciphertext.clone();
+    let raw_slot = other_slot(next_frame.parent);
+    assert_eq!(
+        dir.put(mailbox, raw_slot, sha256(&raw), raw),
+        Err(RelayError::Conflict)
+    );
+    let mut lied = next.clone();
+    lied[17] ^= 0xff;
+    assert_ne!(
+        keymorph_core::frame::decode(&lied, 2).unwrap().parent,
+        cert.child_hash(pubs.len() as u16)
+    );
+    assert_eq!(
+        dir.put(other, raw_slot, sha256(&lied), lied),
+        Err(RelayError::Conflict)
+    );
+
+    dir.put(other, next_frame.parent, sha256(&next), next.clone()).unwrap();
+    assert_eq!(dir.get(other, next_frame.parent).unwrap(), next.as_slice());
+    dir.put(mailbox, next_frame.parent, sha256(&next), next.clone()).unwrap();
+    assert_eq!(dir.get(mailbox, next_frame.parent).unwrap(), next.as_slice());
+
+    let second = keymorph_core::frame::Frame {
+        ciphertext: b"other-pad-use".to_vec(),
+        ..next_frame.clone()
+    }
+    .encode()
+    .unwrap();
+    let mut slot = next_frame.parent;
+    slot[1] ^= 0xff;
+    assert_eq!(
+        dir.put(mailbox, slot, sha256(&second), second),
+        Err(RelayError::Conflict)
+    );
+    assert!(dir.get(mailbox, slot).is_err());
+    assert_eq!(dir.get(mailbox, cert.parent).unwrap(), certified.as_slice());
+}
+
+#[test]
+fn incomplete_certificate_cannot_be_followed_by_the_next_counter() {
+    let mut devices = room();
+    let partial = devices[0].propose(b"\x01hello").unwrap();
+    let pubs = devices[0].member_pubs();
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    assert!(!keymorph_core::frame::certificate_complete_pubs(&decoded, &pubs));
+    let parent = decoded.child_hash(pubs.len() as u16);
+    let counter = decoded.counter + 1;
+    let crafted = keymorph_core::frame::Frame {
+        parent,
+        counter,
+        ciphertext: b"second-use".to_vec(),
+        signatures: vec![keymorph_core::frame::MemberSig {
+            index: 0,
+            signature: [7u8; 64],
+        }],
+        ..decoded.clone()
+    }
+    .encode()
+    .unwrap();
+    let crafted_frame = keymorph_core::frame::decode(&crafted, 2).unwrap();
+    assert_eq!(crafted_frame.counter, decoded.counter + 1);
+    assert_eq!(crafted_frame.parent, parent);
+
+    let mut dir = Directory::default();
+    dir.set_members(&pubs);
+    let mailbox = devices[0].mailbox_id();
+    let other = devices[1].mailbox_id();
+    dir.put(mailbox, decoded.parent, sha256(&partial), partial.clone()).unwrap();
+    assert_eq!(
+        dir.put(other, crafted_frame.parent, sha256(&crafted), crafted.clone()),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(
+        dir.put(mailbox, crafted_frame.parent, sha256(&crafted), crafted),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(dir.get(mailbox, decoded.parent).unwrap(), partial.as_slice());
+    assert!(dir.get(other, crafted_frame.parent).is_err());
+}

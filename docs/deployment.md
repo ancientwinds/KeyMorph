@@ -19,7 +19,7 @@ cargo run -p keymorph-visualizer -- keymorph-nist/runs/successor
 KEYMORPH_RELAY_BIND=127.0.0.1:9443 cargo run -p keymorph-relay
 ```
 
-The process prints the SHA-256 pin of the certificate it just created. Clients must use that pin. The default bind is `127.0.0.1:9443`. A body is stored only when the declared hash is the SHA-256 of those bytes. The directory keeps one ciphertext, and a different one is refused. The same ciphertext bytes may be stored again. `DELETE` is by mailbox id. Bodies are not written to the log. The certificate from this command is a development certificate, not a deployment key.
+The process prints the SHA-256 pin of the certificate it just created. Clients must use that pin. The default bind is `127.0.0.1:9443`. A body is stored only when the declared hash is the SHA-256 of those bytes. A different ciphertext is refused unless the directory has been given the member public keys and the stored frame is a complete certificate whose child hash and next counter match the new frame. The same ciphertext bytes may be stored again. The development process is not given those keys, so it keeps one ciphertext. `DELETE` is by mailbox id. Bodies are not written to the log. The certificate from this command is a development certificate, not a deployment key.
 
 ## Phone stores
 
