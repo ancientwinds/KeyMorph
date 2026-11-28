@@ -10,7 +10,7 @@ One ciphertext is released per parent. Two pre-Apply bodies under the same pad w
 
 Apply ignores a partial certificate, a non-canonical signature, a wrong counter, and a byte string that is not a frame. A state encoding fed to the frame decoder does not become the live state. One silent member leaves the others on the parent. The repair is a new in-person transfer, not a timer.
 
-The relay sees opaque bytes, mailbox ids, and slot ids. It does not see the plaintext. TLS authenticates the relay certificate by a pinned SHA-256. A wrong pin fails the handshake. The relay is not the state installer.
+The relay stores a body only when the declared hash is the SHA-256 of those bytes. A longer or different body does not replace the stored one. Two frames in one mailbox that carry different ciphertexts for the same parent are not both kept, so the relay does not hold the pair whose XOR is the two plaintexts. It does not recover a plaintext. TLS authenticates the relay certificate by a pinned SHA-256. A wrong pin fails the handshake. The relay is not the state installer.
 
 The kill switch, when this device is the holder, queues one `0x04` and does not wait for the other signatures. It deletes the mailbox while the id is still known, then wipes the local state, the identity key, the message rows, and the mailbox id. It does not delete screenshots, photos of the screen, or backups that were already made. A non-holder still deletes and wipes, and does not propose `0x04`.
 

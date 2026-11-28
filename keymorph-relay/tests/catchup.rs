@@ -9,8 +9,15 @@ use std::thread;
 
 use keymorph_core::map::State;
 use keymorph_core::{ApplyOutcome, Device, Mailbox};
-use keymorph_relay::{dev_identity, encode_get, encode_put, listen, roundtrip, Directory};
+use keymorph_relay::{dev_identity, encode_get, encode_put, listen, roundtrip, Directory, RelayError};
 use sha2::{Digest, Sha256};
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let dig = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&dig);
+    out
+}
 
 fn room() -> Vec<Device> {
     keymorph_core::chain::room(2, State::crafted(), [7u8; 16]).expect("room")
@@ -76,4 +83,31 @@ fn two_clients_one_relay_one_message_and_an_offline_catch_up() {
     assert_eq!(devices[0].head(), devices[1].head());
     assert_eq!(devices[1].message_rows().unwrap(), vec![plain.to_vec()]);
     assert_eq!(devices[0].message_rows().unwrap(), devices[1].message_rows().unwrap());
+}
+
+#[test]
+fn relay_does_not_keep_two_uses_of_one_pad() {
+    let mut devices = room();
+    let first_plain = b"\x01one";
+    let second_plain = b"\x01two";
+    let first = devices[0].propose(first_plain).unwrap();
+    let second = devices[0].malicious_ciphertext(second_plain).unwrap();
+    let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
+    let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = c1.iter().zip(c2.iter()).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = first_plain.iter().zip(second_plain.iter()).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+
+    let mut dir = Directory::default();
+    let mailbox = devices[0].mailbox_id();
+    let parent = devices[0].head();
+    let mut other_slot = parent;
+    other_slot[0] ^= 0xff;
+    dir.put(mailbox, parent, sha256(&first), first.clone()).unwrap();
+    assert_eq!(
+        dir.put(mailbox, other_slot, sha256(&second), second),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(dir.get(mailbox, parent).unwrap(), first.as_slice());
+    assert!(dir.get(mailbox, other_slot).is_err());
 }

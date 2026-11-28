@@ -963,6 +963,74 @@ fn signed_message_is_exactly_the_child_hash() {
 }
 
 #[test]
+fn copied_signature_list_cannot_replace_a_proposal() {
+    let mut devices = trio();
+    let partial = devices[0].propose(b"\x01hi").unwrap();
+    let members = devices[0].test_members().to_vec();
+    let mut mailbox = Mailbox::new();
+    mailbox.submit(&partial, &members, 0).unwrap();
+
+    let decoded = decode(&partial, 3).unwrap();
+    let copied = decoded.signatures[0].signature;
+    let poisoned = Frame {
+        signatures: vec![
+            MemberSig { index: 0, signature: copied },
+            MemberSig { index: 1, signature: copied },
+            MemberSig { index: 2, signature: copied },
+        ],
+        ..decoded
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(mailbox.submit(&poisoned, &members, 0), Err(Error::Signature));
+    assert_eq!(mailbox.frames().next().unwrap(), partial.as_slice());
+    assert_eq!(devices[1].apply_frame(&poisoned), ApplyOutcome::Unchanged);
+    assert_eq!(devices[1].counter(), 0);
+
+    let resigned = devices[1].co_sign(&poisoned).unwrap();
+    let again = decode(&resigned, 3).unwrap();
+    let hash = again.child_hash(3);
+    let own = again.signatures.iter().find(|sig| sig.index == 1).unwrap();
+    assert_ne!(own.signature, copied);
+    assert!(verify_strict_bytes(&members[1], &hash, &own.signature));
+
+    let honest = devices[1].co_sign(&partial).unwrap();
+    mailbox.submit(&honest, &members, 0).unwrap();
+    assert_eq!(mailbox.frames().next().unwrap(), honest.as_slice());
+}
+
+#[test]
+fn rejected_fold_does_not_become_the_chain_pad() {
+    let state = State::crafted();
+    let plain = cancelling_length_89(0);
+    let walk = pad(&state, 89);
+    let mut folded = state.clone();
+    live_skew(&mut folded, 0, &plain);
+    let mut factor0 = state.clone();
+    evolve_factor0(&mut factor0);
+    assert_eq!(fingerprint(&folded), fingerprint(&factor0));
+    let reused = pad(&folded, 57);
+    assert_eq!(reused.as_slice(), &walk.as_slice()[32..89]);
+
+    let (left, right) = collision_0x05_pair();
+    let mut a = state.clone();
+    let mut b = state.clone();
+    live_skew(&mut a, 7, &left);
+    live_skew(&mut b, 7, &right);
+    assert_eq!(fingerprint(&a), fingerprint(&b));
+    assert_eq!(pad(&a, 32).as_slice(), pad(&b, 32).as_slice());
+
+    let mut devices = trio();
+    assert!(devices[0].propose(&plain).is_err());
+    assert!(devices[0].propose(&left).is_err());
+    assert!(devices[0].propose(&right).is_err());
+    assert_eq!(devices[0].counter(), 0);
+    assert!(devices[0].store_is_empty());
+    let chain_pad = pad(devices[0].test_state(), 57);
+    assert_ne!(chain_pad.as_slice(), reused.as_slice());
+}
+
+#[test]
 fn two_pre_skew_ciphertexts_are_independent() {
     let mut devices = trio();
     let first_plain = b"\x01one";

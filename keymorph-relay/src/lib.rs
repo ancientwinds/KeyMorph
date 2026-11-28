@@ -40,19 +40,40 @@ impl Directory {
         cipher_hash: [u8; 32],
         body: Vec<u8>,
     ) -> Result<(), RelayError> {
-        if body.len() > MAX_BODY {
+        if body.is_empty() || body.len() > MAX_BODY {
             return Err(RelayError::TooLarge);
+        }
+        let actual = sha256(&body);
+        if cipher_hash != actual {
+            return Err(RelayError::Conflict);
         }
         let key = (mailbox, slot);
         if let Some(existing) = self.slots.get(&key) {
-            if existing.cipher_hash != cipher_hash {
+            if existing.body != body {
                 return Err(RelayError::Conflict);
             }
-            if body.len() < existing.body.len() {
-                return Ok(());
+            return Ok(());
+        }
+        if let Some((parent, ciphertext)) = frame_release(&body) {
+            for ((id, _), stored) in &self.slots {
+                if *id != mailbox {
+                    continue;
+                }
+                let Some((old_parent, old_ciphertext)) = frame_release(&stored.body) else {
+                    continue;
+                };
+                if old_parent == parent && old_ciphertext != ciphertext {
+                    return Err(RelayError::Conflict);
+                }
             }
         }
-        self.slots.insert(key, Slot { cipher_hash, body });
+        self.slots.insert(
+            key,
+            Slot {
+                cipher_hash: actual,
+                body,
+            },
+        );
         Ok(())
     }
 
@@ -126,6 +147,13 @@ pub fn dev_identity() -> Identity {
         pin,
         server: Arc::new(server),
     }
+}
+
+/// Parent and ciphertext of a frame body. A body that is not a frame is
+/// ignored by the pad-use check. The plaintext is not recovered.
+fn frame_release(body: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+    let frame = keymorph_core::frame::decode(body, keymorph_core::frame::MAX_MEMBERS).ok()?;
+    Some((frame.parent, frame.ciphertext))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -344,15 +372,20 @@ mod tests {
         let mut dir = Directory::default();
         let mailbox = [1u8; 16];
         let slot = [2u8; 32];
-        let hash = [3u8; 32];
-        dir.put(mailbox, slot, hash, b"cipher".to_vec()).unwrap();
+        let body = b"cipher".to_vec();
+        let hash = sha256(&body);
+        dir.put(mailbox, slot, hash, body.clone()).unwrap();
         assert_eq!(
             dir.put(mailbox, slot, [4u8; 32], b"other".to_vec()),
             Err(RelayError::Conflict)
         );
+        let longer = b"cipher-plus-sig".to_vec();
+        assert_eq!(dir.put(mailbox, slot, hash, longer.clone()), Err(RelayError::Conflict));
+        assert_eq!(
+            dir.put(mailbox, slot, sha256(&longer), longer),
+            Err(RelayError::Conflict)
+        );
         assert_eq!(dir.get(mailbox, slot).unwrap(), b"cipher");
-        dir.put(mailbox, slot, hash, b"cipher-plus-sig".to_vec()).unwrap();
-        assert_eq!(dir.get(mailbox, slot).unwrap(), b"cipher-plus-sig");
         assert_eq!(dir.delete_mailbox(mailbox), 1);
         assert_eq!(dir.get(mailbox, slot), Err(RelayError::Missing));
     }
@@ -374,8 +407,9 @@ mod tests {
         });
         let mailbox = [9u8; 16];
         let slot = [8u8; 32];
-        let hash = [7u8; 32];
-        let response = roundtrip(&address, identity.pin, &encode_put(mailbox, slot, hash, b"opaque")).unwrap();
+        let body = b"opaque";
+        let hash = sha256(body);
+        let response = roundtrip(&address, identity.pin, &encode_put(mailbox, slot, hash, body)).unwrap();
         assert_eq!(response[0], 0);
         let response = roundtrip(&address, identity.pin, &encode_get(mailbox, slot)).unwrap();
         assert_eq!(response[0], 0);

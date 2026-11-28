@@ -4,7 +4,7 @@
 //! `Apply` runs only for a full strict certificate on that hash, with
 //! `frame.n` equal to the local counter. The previous state is zeroized.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand_core::{CryptoRng, RngCore};
@@ -161,6 +161,7 @@ impl Mailbox {
         if !verify_strict_bytes(key, &hash, &sig.signature) {
             return Err(Error::Signature);
         }
+        verified_signatures(&frame, members, &hash)?;
         if let Some(existing) = self.slots.get(&frame.parent) {
             let old = decode(existing, members.len())?;
             if old.ciphertext != frame.ciphertext {
@@ -174,6 +175,20 @@ impl Mailbox {
         self.slots.insert(frame.parent, frame_bytes.to_vec());
         Ok(())
     }
+}
+
+fn verified_signatures(frame: &Frame, members: &[VerifyingKey], hash: &[u8; 32]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for sig in &frame.signatures {
+        let index = usize::from(sig.index);
+        if index >= members.len() || !seen.insert(sig.index) {
+            return Err(Error::Signature);
+        }
+        if !verify_strict_bytes(&members[index], hash, &sig.signature) {
+            return Err(Error::Signature);
+        }
+    }
+    Ok(())
 }
 
 impl Default for Mailbox {
@@ -410,10 +425,13 @@ impl Device {
                 .commit(self.chain.head, hash, &plain, &frame.ciphertext)?;
         }
         let mut sigs = frame.signatures.clone();
-        if !sigs.iter().any(|sig| sig.index == self.index) {
+        let own = sign_hash(&self.signing, &hash);
+        if let Some(slot) = sigs.iter_mut().find(|sig| sig.index == self.index) {
+            slot.signature = own;
+        } else {
             sigs.push(MemberSig {
                 index: self.index,
-                signature: sign_hash(&self.signing, &hash),
+                signature: own,
             });
         }
         let signed = Frame {
