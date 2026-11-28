@@ -108,7 +108,7 @@ fn signed_frame(devices: &[Device], counter: u64, plain: &[u8], who: &[usize]) -
         &devices[0].head(),
         counter,
         &ciphertext,
-        devices.len() as u16,
+        &devices[0].member_pubs(),
     );
     let signatures = who
         .iter()
@@ -558,7 +558,7 @@ fn integers_are_big_endian() {
     let sums = bucket_sums(1, &plain);
     assert_eq!(sums[7], 1);
     assert_eq!(sums[0], 0);
-    let hash = decoded.child_hash(3);
+    let hash = decoded.child_hash(&devices[0].member_pubs());
     assert!(verify_strict_bytes(
         &devices[0].test_members()[0],
         &hash,
@@ -571,8 +571,9 @@ fn integers_are_big_endian() {
     little.update(decoded.parent);
     little.update(1u64.to_le_bytes());
     little.update(&decoded.ciphertext);
-    for index in 0u16..3 {
-        little.update(index.to_be_bytes());
+    for (index, key) in devices[0].member_pubs().iter().enumerate() {
+        little.update((index as u16).to_be_bytes());
+        little.update(key);
     }
     let mut le_hash = [0u8; 32];
     le_hash.copy_from_slice(&little.finalize());
@@ -768,7 +769,14 @@ fn partial_destroy_does_not_wipe() {
 fn duplicate_indices(devices: &[Device], plain: &[u8]) -> Vec<u8> {
     let stream = pad(devices[0].test_state(), plain.len());
     let ciphertext = xor_with_pad(plain, stream.as_slice());
-    let hash = child_hash(VERSION, &CONV, &devices[0].head(), 0, &ciphertext, 3);
+    let hash = child_hash(
+        VERSION,
+        &CONV,
+        &devices[0].head(),
+        0,
+        &ciphertext,
+        &devices[0].member_pubs(),
+    );
     let sig0 = devices[0].test_sign(&hash);
     let sig1 = devices[1].test_sign(&hash);
     Frame {
@@ -801,7 +809,14 @@ fn zero_signature(devices: &[Device], plain: &[u8]) -> Vec<u8> {
 fn high_index(devices: &[Device], plain: &[u8]) -> Vec<u8> {
     let stream = pad(devices[0].test_state(), plain.len());
     let ciphertext = xor_with_pad(plain, stream.as_slice());
-    let hash = child_hash(VERSION, &CONV, &devices[0].head(), 0, &ciphertext, 3);
+    let hash = child_hash(
+        VERSION,
+        &CONV,
+        &devices[0].head(),
+        0,
+        &ciphertext,
+        &devices[0].member_pubs(),
+    );
     Frame {
         version: VERSION,
         conv: CONV,
@@ -855,7 +870,7 @@ fn verifier_is_strict() {
     let devices = trio();
     let frame = noncanonical_frame(&devices, b"\x01hi");
     let decoded = decode(&frame, 3).unwrap();
-    let hash = decoded.child_hash(3);
+    let hash = decoded.child_hash(&devices[0].member_pubs());
     let sig = decoded
         .signatures
         .iter()
@@ -900,7 +915,8 @@ fn signed_message_is_exactly_the_child_hash() {
     let plain = b"\x01hi";
     let proposal = devices[0].propose(plain).unwrap();
     let decoded = decode(&proposal, 3).unwrap();
-    let hash = decoded.child_hash(3);
+    let pubs = devices[0].member_pubs();
+    let hash = decoded.child_hash(&pubs);
     let mut manual = Sha256::new();
     manual.update(b"keymorph-child-v1");
     manual.update([VERSION]);
@@ -908,8 +924,9 @@ fn signed_message_is_exactly_the_child_hash() {
     manual.update(decoded.parent);
     manual.update(decoded.counter.to_be_bytes());
     manual.update(&decoded.ciphertext);
-    for index in 0u16..3 {
-        manual.update(index.to_be_bytes());
+    for (index, key) in pubs.iter().enumerate() {
+        manual.update((index as u16).to_be_bytes());
+        manual.update(key);
     }
     let mut expect = [0u8; 32];
     expect.copy_from_slice(&manual.finalize());
@@ -990,7 +1007,7 @@ fn copied_signature_list_cannot_replace_a_proposal() {
 
     let resigned = devices[1].co_sign(&poisoned).unwrap();
     let again = decode(&resigned, 3).unwrap();
-    let hash = again.child_hash(3);
+    let hash = again.child_hash(&devices[0].member_pubs());
     let own = again.signatures.iter().find(|sig| sig.index == 1).unwrap();
     assert_ne!(own.signature, copied);
     assert!(verify_strict_bytes(&members[1], &hash, &own.signature));

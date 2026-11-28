@@ -1,10 +1,11 @@
 //! Length-bounded frames. Integers are big-endian.
 //!
-//! The child hash covers the version byte and the canonical signature order
-//! (member indices `0 .. |M|-1` as big-endian `u16`). Signature bytes are not
-//! in the hash. A relay that flips the version, or that permutes the signature
-//! list, cannot produce a second child: the flipped version no longer verifies,
-//! and a permutation sorts back to the same order.
+//! The child hash covers the version byte, the member public keys in index
+//! order, and the canonical signature order (member indices `0 .. |M|-1` as
+//! big-endian `u16`). Signature bytes are not in the hash. A relay that flips
+//! the version, swaps the member set, or permutes the signature list cannot
+//! produce a second child: the flipped version no longer verifies, and a
+//! permutation sorts back to the same order.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -52,7 +53,7 @@ pub fn child_hash(
     parent: &[u8; 32],
     counter: u64,
     ciphertext: &[u8],
-    member_count: u16,
+    member_pubs: &[[u8; 32]],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"keymorph-child-v1");
@@ -61,8 +62,9 @@ pub fn child_hash(
     hasher.update(parent);
     hasher.update(counter.to_be_bytes());
     hasher.update(ciphertext);
-    for index in 0..member_count {
-        hasher.update(index.to_be_bytes());
+    for (index, key) in member_pubs.iter().enumerate() {
+        hasher.update((index as u16).to_be_bytes());
+        hasher.update(key);
     }
     let dig = hasher.finalize();
     let mut out = [0u8; 32];
@@ -83,14 +85,14 @@ pub fn verify_strict_bytes(key: &VerifyingKey, hash: &[u8; 32], sig: &[u8; 64]) 
 }
 
 impl Frame {
-    pub fn child_hash(&self, member_count: u16) -> [u8; 32] {
+    pub fn child_hash(&self, member_pubs: &[[u8; 32]]) -> [u8; 32] {
         child_hash(
             self.version,
             &self.conv,
             &self.parent,
             self.counter,
             &self.ciphertext,
-            member_count,
+            member_pubs,
         )
     }
 
@@ -199,7 +201,8 @@ pub fn certificate_complete(frame: &Frame, members: &[VerifyingKey]) -> bool {
     if sigs.len() != members.len() {
         return false;
     }
-    let hash = frame.child_hash(members.len() as u16);
+    let pubs: Vec<[u8; 32]> = members.iter().map(VerifyingKey::to_bytes).collect();
+    let hash = frame.child_hash(&pubs);
     for (expected, sig) in sigs.iter().enumerate() {
         if usize::from(sig.index) != expected {
             return false;
@@ -214,8 +217,34 @@ pub fn certificate_complete(frame: &Frame, members: &[VerifyingKey]) -> bool {
     true
 }
 
-/// Member public keys carried after the signatures. They are not part of the
-/// child hash, not a secret, and not plaintext. An empty trailer is no keys.
+/// Every carried signature verifies under `pubs`, which is the member set
+/// inside the child hash. A complete certificate is stricter: it needs one
+/// signature from every index.
+pub fn signatures_match_pubs(frame: &Frame, pubs: &[[u8; 32]]) -> bool {
+    if pubs.is_empty() || pubs.len() > MAX_MEMBERS || frame.signatures.is_empty() {
+        return false;
+    }
+    let hash = frame.child_hash(pubs);
+    let mut seen = [false; MAX_MEMBERS];
+    for sig in &frame.signatures {
+        let index = usize::from(sig.index);
+        if index >= pubs.len() || seen[index] {
+            return false;
+        }
+        seen[index] = true;
+        let Ok(key) = VerifyingKey::from_bytes(&pubs[index]) else {
+            return false;
+        };
+        if !verify_strict_bytes(&key, &hash, &sig.signature) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Member public keys carried after the signatures. The same keys are inside
+/// the child hash. They are not a secret and not plaintext. An empty trailer
+/// is no keys.
 pub fn member_pubs_in(bytes: &[u8]) -> Vec<[u8; 32]> {
     let Ok(prefix) = signature_prefix_len(bytes) else {
         return Vec::new();

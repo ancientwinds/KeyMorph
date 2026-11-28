@@ -151,7 +151,8 @@ impl Mailbox {
         proposer: u16,
     ) -> Result<(), Error> {
         let frame = decode(frame_bytes, members.len())?;
-        let hash = frame.child_hash(members.len() as u16);
+        let pubs: Vec<[u8; 32]> = members.iter().map(VerifyingKey::to_bytes).collect();
+        let hash = frame.child_hash(&pubs);
         let Some(sig) = frame.signatures.iter().find(|sig| sig.index == proposer) else {
             return Err(Error::Signature);
         };
@@ -406,7 +407,7 @@ impl Device {
         self.check_open_frame(&frame)?;
         let plain = self.recover(&frame.ciphertext)?;
         let proposer = self.proposer_for(&plain)?;
-        let hash = frame.child_hash(self.chain.members.len() as u16);
+        let hash = frame.child_hash(&self.member_pubs());
         let Some(proposer_sig) = frame.signatures.iter().find(|sig| sig.index == proposer) else {
             return Err(Error::Signature);
         };
@@ -451,7 +452,7 @@ impl Device {
         if frame.conv != self.chain.conv || frame.version != VERSION {
             return ApplyOutcome::Unchanged;
         }
-        let hash = frame.child_hash(self.chain.members.len() as u16);
+        let hash = frame.child_hash(&self.member_pubs());
         if frame.parent != self.chain.head {
             if self.chain.head == hash && self.chain.counter == frame.counter.saturating_add(1) {
                 return ApplyOutcome::AlreadyApplied;
@@ -514,7 +515,7 @@ impl Device {
             &self.chain.head,
             self.chain.counter,
             &ciphertext,
-            self.chain.members.len() as u16,
+            &self.member_pubs(),
         );
         let frame = Frame {
             version: VERSION,
@@ -599,7 +600,7 @@ impl Device {
             &parent,
             self.chain.counter,
             &ciphertext,
-            self.chain.members.len() as u16,
+            &self.member_pubs(),
         );
         self.store
             .commit(parent, hash, plaintext, &ciphertext)?;
@@ -618,7 +619,7 @@ impl Device {
             &self.chain.head,
             self.chain.counter,
             ciphertext,
-            self.chain.members.len() as u16,
+            &self.member_pubs(),
         );
         let frame = Frame {
             version: VERSION,

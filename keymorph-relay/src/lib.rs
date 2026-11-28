@@ -61,6 +61,10 @@ impl Directory {
             return Ok(());
         }
         let incoming = ciphertext_bytes(&body);
+        let incoming_pubs = keymorph_core::frame::member_pubs_in(&body);
+        if self.signer_set_changes(&incoming, &incoming_pubs) {
+            return Err(RelayError::Conflict);
+        }
         let seen = self.slots.values().any(|stored| ciphertext_bytes(&stored.body) == incoming);
         if !self.slots.is_empty() && !seen && !self.successor_of_complete_certificate(&body) {
             return Err(RelayError::Conflict);
@@ -184,7 +188,11 @@ impl Directory {
             let Some(next) = frame.counter.checked_add(1) else {
                 return false;
             };
-            incoming.counter == next && incoming.parent == frame.child_hash(pubs.len() as u16)
+            let carried = keymorph_core::frame::member_pubs_in(body);
+            incoming.counter == next
+                && incoming.parent == frame.child_hash(&pubs)
+                && (carried.is_empty() || carried == pubs)
+                && keymorph_core::frame::signatures_match_pubs(&incoming, &pubs)
         });
         if !linked {
             return false;
@@ -207,6 +215,18 @@ impl Directory {
 
     /// Public keys carried on the stored frame. `set_members` is only the
     /// fallback for a frame that has no trailer.
+    /// A later copy of a ciphertext may not present a different member set.
+    /// That copy would otherwise be a complete certificate for a fresh key.
+    fn signer_set_changes(&self, ciphertext: &[u8], incoming_pubs: &[[u8; 32]]) -> bool {
+        self.slots.values().any(|stored| {
+            if ciphertext_bytes(&stored.body) != ciphertext {
+                return false;
+            }
+            let established = keymorph_core::frame::member_pubs_in(&stored.body);
+            !established.is_empty() && established != incoming_pubs
+        })
+    }
+
     fn pubs_for(&self, body: &[u8]) -> Vec<[u8; 32]> {
         let carried = keymorph_core::frame::member_pubs_in(body);
         if carried.is_empty() {

@@ -16,7 +16,7 @@ keymorph-analyzer         reads result.json
 keymorph-visualizer       charts that file
 ```
 
-A message the holder may send is proposed, co-signed by the other members, and released once for that parent. The relay stores that ciphertext. It reads the ciphertext field, or the whole body when the body is not a frame, and it does not learn the plaintext. A peer who missed the apply reads the blob later and applies the same certificate. A second ciphertext is refused, including a lied parent, a raw body, and another mailbox, unless the stored frame carries the member public keys, every signature verifies, and the new frame's parent is that child hash with the counter one greater. The same ciphertext bytes may be copied.
+A message the holder may send is proposed, co-signed by the other members, and released once for that parent. The relay stores that ciphertext. It reads the ciphertext field, or the whole body when the body is not a frame, and it does not learn the plaintext. A peer who missed the apply reads the blob later and applies the same certificate. A second ciphertext is refused, including a lied parent, a raw body, and another mailbox, unless the stored frame carries the member public keys, those keys are inside the child hash, and the new frame's signatures verify under that set with the counter one greater. A same-ciphertext copy that changes the member set is refused. The same ciphertext bytes may be copied when the member set is unchanged.
 
 At rest, the state is sealed with a wrapping key. Share A is device-bound. Share B is Argon2id over the code. The message pad is not that key. TLS to the relay is separate from the pad.
 
