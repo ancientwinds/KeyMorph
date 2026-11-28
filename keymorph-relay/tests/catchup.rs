@@ -217,8 +217,10 @@ fn complete_certificate_can_be_followed_by_the_next_counter() {
 
     assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
     assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
-    let next = devices[0].propose(b"\x01next").unwrap();
+    let proposed = devices[0].propose(b"\x01next").unwrap();
+    let next = devices[1].co_sign(&proposed).unwrap();
     let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&next_frame, &pubs));
     assert_eq!(next_frame.counter, cert.counter + 1);
     assert_eq!(next_frame.parent, cert.child_hash(&pubs));
 
@@ -381,8 +383,10 @@ fn running_process_reads_member_keys_from_the_stored_frame() {
 
     assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
     assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
-    let next = devices[0].propose(b"\x01next").unwrap();
+    let proposed = devices[0].propose(b"\x01next").unwrap();
+    let next = devices[1].co_sign(&proposed).unwrap();
     let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&next_frame, &pubs));
     assert_ne!(next_frame.parent, decoded.parent);
     assert_ne!(next_frame.parent, cert_slot);
     assert_eq!(next_frame.parent, decoded.child_hash(&pubs));
@@ -478,14 +482,48 @@ fn running_process_rejects_an_unsigned_successor() {
 
     assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
     assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
-    let next = devices[0].propose(b"\x01next").unwrap();
+    let proposed = devices[0].propose(b"\x01next").unwrap();
+    let next = devices[1].co_sign(&proposed).unwrap();
     let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
     assert_eq!(next_frame.parent, parent);
     assert_eq!(next_frame.counter, 1);
-    assert!(keymorph_core::frame::signatures_match_pubs(&next_frame, &pubs));
+    assert!(keymorph_core::frame::certificate_complete_pubs(&next_frame, &pubs));
     assert_eq!(put_status(&address, pin, mailbox, next_frame.parent, &next), 0);
     let got = roundtrip(&address, pin, &encode_get(mailbox, next_frame.parent)).unwrap();
     assert_eq!(&got[5..], next.as_slice());
+}
+
+#[test]
+fn running_process_rejects_a_one_member_successor() {
+    let mut devices = room();
+    let certified = certify(&mut devices, b"\x01hello");
+    let pubs = keymorph_core::frame::member_pubs_in(&certified);
+    let cert = keymorph_core::frame::decode(&certified, 2).unwrap();
+    let (address, pin) = listen_on();
+    let mailbox = devices[0].mailbox_id();
+    assert_eq!(put_status(&address, pin, mailbox, cert.parent, &certified), 0);
+    assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
+    assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
+
+    let partial = devices[0].propose(b"\x01other").unwrap();
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    assert_eq!(decoded.parent, cert.child_hash(&pubs));
+    assert_eq!(decoded.counter, cert.counter + 1);
+    assert_eq!(keymorph_core::frame::member_pubs_in(&partial), pubs);
+    assert!(keymorph_core::frame::signatures_match_pubs(&decoded, &pubs));
+    assert!(!keymorph_core::frame::certificate_complete_pubs(&decoded, &pubs));
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 2);
+    let missing = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(missing[0], 1);
+
+    let full = devices[1].co_sign(&partial).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&full, 2).unwrap(),
+        &pubs
+    ));
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &full), 0);
+    let got = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(&got[5..], full.as_slice());
 }
 
 #[test]

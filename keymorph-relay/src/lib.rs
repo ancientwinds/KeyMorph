@@ -161,9 +161,10 @@ pub fn dev_identity() -> Identity {
 
 impl Directory {
     /// A new ciphertext is the next frame only when a stored frame verifies
-    /// as a complete certificate, the new body is a frame, its parent is that
-    /// certificate's child hash, and its counter is one greater. A raw body,
-    /// a lied parent, and a second frame at that same counter are not.
+    /// as a complete certificate and the new body is a complete certificate
+    /// under that same member set, its parent is that child hash, and its
+    /// counter is one greater. One signature is not enough. A raw body, a
+    /// lied parent, and a second frame at that same counter are not.
     fn successor_of_complete_certificate(&self, body: &[u8]) -> bool {
         use keymorph_core::frame::{
             certificate_complete_pubs, decode, MAX_MEMBERS, VERSION,
@@ -192,7 +193,7 @@ impl Directory {
             incoming.counter == next
                 && incoming.parent == frame.child_hash(&pubs)
                 && (carried.is_empty() || carried == pubs)
-                && keymorph_core::frame::signatures_match_pubs(&incoming, &pubs)
+                && certificate_complete_pubs(&incoming, &pubs)
         });
         if !linked {
             return false;
