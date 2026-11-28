@@ -111,3 +111,91 @@ fn relay_does_not_keep_two_uses_of_one_pad() {
     assert_eq!(dir.get(mailbox, parent).unwrap(), first.as_slice());
     assert!(dir.get(mailbox, other_slot).is_err());
 }
+
+fn pad_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, [u8; 16], [u8; 32]) {
+    let mut devices = room();
+    let first_plain = b"\x01one";
+    let second_plain = b"\x01two";
+    let first = devices[0].propose(first_plain).unwrap();
+    let second = devices[0].malicious_ciphertext(second_plain).unwrap();
+    let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
+    let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = c1.iter().zip(&c2).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = first_plain.iter().zip(second_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+    let mailbox = devices[0].mailbox_id();
+    let parent = devices[0].head();
+    assert_ne!(mailbox, devices[1].mailbox_id());
+    (first, second, c2, xor_p, mailbox, parent)
+}
+
+fn other_slot(parent: [u8; 32]) -> [u8; 32] {
+    let mut slot = parent;
+    slot[0] ^= 0xff;
+    slot
+}
+
+#[test]
+fn relay_rejects_a_lied_parent_for_the_same_pad() {
+    let (first, second, _, _, mailbox, parent) = pad_pair();
+    let mut lied = second;
+    lied[17] ^= 0xff;
+    let honest = keymorph_core::frame::decode(&first, 2).unwrap();
+    let forged = keymorph_core::frame::decode(&lied, 2).unwrap();
+    assert_ne!(honest.parent, forged.parent);
+    assert_ne!(honest.ciphertext, forged.ciphertext);
+
+    let mut dir = Directory::default();
+    let slot = other_slot(parent);
+    dir.put(mailbox, parent, sha256(&first), first.clone()).unwrap();
+    assert_eq!(
+        dir.put(mailbox, slot, sha256(&lied), lied),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(dir.get(mailbox, parent).unwrap(), first.as_slice());
+    assert!(dir.get(mailbox, slot).is_err());
+}
+
+#[test]
+fn relay_rejects_a_raw_second_ciphertext() {
+    let (first, _, raw, _, mailbox, parent) = pad_pair();
+    assert!(keymorph_core::frame::decode(&raw, 2).is_err());
+    let mut dir = Directory::default();
+    let slot = other_slot(parent);
+    dir.put(mailbox, parent, sha256(&first), first.clone()).unwrap();
+    assert_eq!(
+        dir.put(mailbox, slot, sha256(&raw), raw),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(dir.get(mailbox, parent).unwrap(), first.as_slice());
+    assert!(dir.get(mailbox, slot).is_err());
+}
+
+#[test]
+fn relay_rejects_the_second_ciphertext_in_another_mailbox() {
+    let mut devices = room();
+    let first_plain = b"\x01one";
+    let second_plain = b"\x01two";
+    let first = devices[0].propose(first_plain).unwrap();
+    let second = devices[0].malicious_ciphertext(second_plain).unwrap();
+    let c1 = keymorph_core::frame::decode(&first, 2).unwrap().ciphertext;
+    let c2 = keymorph_core::frame::decode(&second, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = c1.iter().zip(&c2).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = first_plain.iter().zip(second_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+
+    let mailbox = devices[0].mailbox_id();
+    let other = devices[1].mailbox_id();
+    let parent = devices[0].head();
+    assert_ne!(mailbox, other);
+    let mut dir = Directory::default();
+    dir.put(mailbox, parent, sha256(&first), first.clone()).unwrap();
+    assert_eq!(
+        dir.put(other, parent, sha256(&second), second),
+        Err(RelayError::Conflict)
+    );
+    assert_eq!(dir.get(mailbox, parent).unwrap(), first.as_slice());
+    assert!(dir.get(other, parent).is_err());
+    dir.put(other, parent, sha256(&first), first.clone()).unwrap();
+    assert_eq!(dir.get(other, parent).unwrap(), first.as_slice());
+}

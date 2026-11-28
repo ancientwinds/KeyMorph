@@ -1,6 +1,9 @@
-//! TLS mailbox. The body is opaque. The relay does not parse a frame and
-//! does not learn a plaintext. A slot keeps one ciphertext hash. A second
-//! hash is refused. Delete is addressed by mailbox id.
+//! TLS mailbox. A slot stores a body only when the declared hash is the
+//! SHA-256 of those bytes. The directory keeps one ciphertext: a frame's
+//! ciphertext field, or the whole body when the body is not a frame. A
+//! different ciphertext is refused in every mailbox, including a lied parent
+//! and a raw body. The same ciphertext bytes may be stored again. The relay
+//! does not recover a plaintext. Delete is addressed by mailbox id.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -54,17 +57,10 @@ impl Directory {
             }
             return Ok(());
         }
-        if let Some((parent, ciphertext)) = frame_release(&body) {
-            for ((id, _), stored) in &self.slots {
-                if *id != mailbox {
-                    continue;
-                }
-                let Some((old_parent, old_ciphertext)) = frame_release(&stored.body) else {
-                    continue;
-                };
-                if old_parent == parent && old_ciphertext != ciphertext {
-                    return Err(RelayError::Conflict);
-                }
+        let incoming = ciphertext_bytes(&body);
+        for stored in self.slots.values() {
+            if ciphertext_bytes(&stored.body) != incoming {
+                return Err(RelayError::Conflict);
             }
         }
         self.slots.insert(
@@ -149,11 +145,15 @@ pub fn dev_identity() -> Identity {
     }
 }
 
-/// Parent and ciphertext of a frame body. A body that is not a frame is
-/// ignored by the pad-use check. The plaintext is not recovered.
-fn frame_release(body: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
-    let frame = keymorph_core::frame::decode(body, keymorph_core::frame::MAX_MEMBERS).ok()?;
-    Some((frame.parent, frame.ciphertext))
+/// Ciphertext bytes this body would retain. A decodable frame contributes
+/// its ciphertext field, so a flipped parent is still the same pad use. Any
+/// other body is taken whole, so a raw ciphertext is not invisible. The
+/// plaintext is not recovered.
+fn ciphertext_bytes(body: &[u8]) -> Vec<u8> {
+    match keymorph_core::frame::decode(body, keymorph_core::frame::MAX_MEMBERS) {
+        Ok(frame) => frame.ciphertext,
+        Err(_) => body.to_vec(),
+    }
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

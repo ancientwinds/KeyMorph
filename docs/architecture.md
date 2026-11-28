@@ -10,13 +10,13 @@ keymorph-ffi              C ABI. Secrets cross as caller-owned bytes.
 keymorph-core             pad, frames, certificates, Apply, wipe
 keymorph-bootstrap        in-person header and state QR chunks
 keymorph-store            at-rest wrapper. Not the message cipher.
-keymorph-relay            TLS mailbox. Opaque blobs.
+keymorph-relay            TLS mailbox. One ciphertext.
 keymorph-nist             SP 800-22 on pad bytes
 keymorph-analyzer         reads result.json
 keymorph-visualizer       charts that file
 ```
 
-A message the holder may send is proposed, co-signed by the other members, and released once for that parent. The relay stores the frame bytes. It does not parse them and it does not learn the plaintext. A peer who missed the apply reads the blob later and applies the same certificate. A second ciphertext for the same parent is refused.
+A message the holder may send is proposed, co-signed by the other members, and released once for that parent. The relay stores that ciphertext. It reads the ciphertext field, or the whole body when the body is not a frame, and it does not learn the plaintext. A peer who missed the apply reads the blob later and applies the same certificate. A second ciphertext is refused, including a lied parent, a raw body, and another mailbox. The same ciphertext bytes may be copied.
 
 At rest, the state is sealed with a wrapping key. Share A is device-bound. Share B is Argon2id over the code. The message pad is not that key. TLS to the relay is separate from the pad.
 
