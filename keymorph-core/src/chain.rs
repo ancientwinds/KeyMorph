@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::frame::{
-    certificate_complete, child_hash, decode, sign_hash, verify_strict_bytes, Frame, MemberSig,
-    VERSION,
+    attach_member_pubs, certificate_complete, child_hash, decode, sign_hash, verify_strict_bytes,
+    Frame, MemberSig, VERSION,
 };
 use crate::map::{fingerprint, State};
 use crate::pad::{pad, xor_with_pad};
@@ -438,7 +438,7 @@ impl Device {
             signatures: sigs,
             ..frame
         };
-        signed.encode()
+        self.export_frame(signed)
     }
 
     pub fn apply_frame(&mut self, frame_bytes: &[u8]) -> ApplyOutcome {
@@ -527,7 +527,7 @@ impl Device {
                 signature: sign_hash(&self.signing, &hash),
             }],
         };
-        frame.encode()
+        self.export_frame(frame)
     }
 
     pub fn destroy(&mut self, relay: &mut RecordingRelay) {
@@ -631,12 +631,16 @@ impl Device {
                 signature: sign_hash(&self.signing, &hash),
             }],
         };
-        let bytes = frame.encode()?;
+        let bytes = self.export_frame(frame)?;
         if release {
             self.released_frame = Some(bytes.clone());
         }
         let _ = plaintext;
         Ok(bytes)
+    }
+
+    fn export_frame(&self, frame: Frame) -> Result<Vec<u8>, Error> {
+        attach_member_pubs(frame.encode()?, &self.member_pubs())
     }
 
     fn check_open_frame(&self, frame: &Frame) -> Result<(), Error> {

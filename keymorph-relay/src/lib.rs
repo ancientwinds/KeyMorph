@@ -1,10 +1,11 @@
 //! TLS mailbox. A slot stores a body only when the declared hash is the
 //! SHA-256 of those bytes. Distinct ciphertext bytes are refused, including a
 //! lied parent, a raw body, and another mailbox, until a stored frame is a
-//! complete member certificate. The one frame that may follow it has that
-//! certificate's child hash as its parent and a counter one greater. The same
-//! ciphertext bytes may be stored again. The relay does not recover a
-//! plaintext. Delete is addressed by mailbox id.
+//! complete member certificate. The member public keys are the trailer on
+//! that frame. The one frame that may follow it has that certificate's child
+//! hash as its parent and a counter one greater. The same ciphertext bytes
+//! may be stored again. The relay does not recover a plaintext. Delete is
+//! addressed by mailbox id.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -81,9 +82,8 @@ impl Directory {
             .ok_or(RelayError::Missing)
     }
 
-    /// Member public keys used to recognize a complete certificate.
-    /// Without them, no frame is complete, and a second ciphertext stays
-    /// `Conflict`.
+    /// Fallback public keys for a stored frame that carries none.
+    /// The running process does not call this. It reads the trailer.
     pub fn set_members(&mut self, member_pubs: &[[u8; 32]]) {
         self.members = member_pubs.to_vec();
     }
@@ -103,7 +103,9 @@ pub struct Identity {
 
 pub fn dev_identity() -> Identity {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let dir = std::env::temp_dir().join(format!("keymorph-relay-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("keymorph-relay-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     let key_path = dir.join("key.pem");
@@ -165,21 +167,24 @@ impl Directory {
         let Ok(incoming) = decode(body, MAX_MEMBERS) else {
             return false;
         };
-        if incoming.version != VERSION || self.members.is_empty() {
+        if incoming.version != VERSION {
             return false;
         }
-        let count = self.members.len() as u16;
         let linked = self.slots.values().any(|stored| {
             let Ok(frame) = decode(&stored.body, MAX_MEMBERS) else {
                 return false;
             };
-            if !certificate_complete_pubs(&frame, &self.members) || frame.conv != incoming.conv {
+            let pubs = self.pubs_for(&stored.body);
+            if pubs.is_empty()
+                || !certificate_complete_pubs(&frame, &pubs)
+                || frame.conv != incoming.conv
+            {
                 return false;
             }
             let Some(next) = frame.counter.checked_add(1) else {
                 return false;
             };
-            incoming.counter == next && incoming.parent == frame.child_hash(count)
+            incoming.counter == next && incoming.parent == frame.child_hash(pubs.len() as u16)
         });
         if !linked {
             return false;
@@ -198,6 +203,17 @@ impl Directory {
             }
         }
         true
+    }
+
+    /// Public keys carried on the stored frame. `set_members` is only the
+    /// fallback for a frame that has no trailer.
+    fn pubs_for(&self, body: &[u8]) -> Vec<[u8; 32]> {
+        let carried = keymorph_core::frame::member_pubs_in(body);
+        if carried.is_empty() {
+            self.members.clone()
+        } else {
+            carried
+        }
     }
 }
 

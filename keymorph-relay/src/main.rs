@@ -1,4 +1,5 @@
-//! TLS mailbox process. Bodies stay opaque.
+//! TLS mailbox process. Member public keys are read from the stored frame.
+//! The process does not recover a plaintext.
 
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};

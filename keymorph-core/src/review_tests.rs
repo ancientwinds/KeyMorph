@@ -246,9 +246,10 @@ fn permuted_certificate_same_successor() {
 fn swap_outer_signatures(frame: &[u8]) -> Vec<u8> {
     let mut out = frame.to_vec();
     let body = u32::from_be_bytes(out[57..61].try_into().unwrap()) as usize;
-    let start = HEADER_LEN + body + 2;
+    let count_at = HEADER_LEN + body;
+    let count = u16::from_be_bytes(out[count_at..count_at + 2].try_into().unwrap()) as usize;
+    let start = count_at + 2;
     let width = 66;
-    let count = (out.len() - start) / width;
     assert!(count >= 2);
     let last = start + (count - 1) * width;
     let saved = out[start..start + width].to_vec();

@@ -161,11 +161,15 @@ pub fn decode(bytes: &[u8], member_count: usize) -> Result<Frame, Error> {
     }
     let sig_bytes = sig_count.checked_mul(SIG_LEN).ok_or(Error::BadFrame)?;
     let rest = bytes.get(sig_at + 2..).ok_or(Error::BadFrame)?;
-    if rest.len() != sig_bytes {
+    if rest.len() < sig_bytes {
+        return Err(Error::BadFrame);
+    }
+    let (sig_rest, trailer) = rest.split_at(sig_bytes);
+    if !trailer.is_empty() && member_pubs_trailer(trailer).is_none() {
         return Err(Error::BadFrame);
     }
     let mut signatures = Vec::with_capacity(sig_count);
-    for chunk in rest.chunks(SIG_LEN) {
+    for chunk in sig_rest.chunks(SIG_LEN) {
         let index = u16::from_be_bytes([chunk[0], chunk[1]]);
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&chunk[2..66]);
@@ -208,6 +212,77 @@ pub fn certificate_complete(frame: &Frame, members: &[VerifyingKey]) -> bool {
         }
     }
     true
+}
+
+/// Member public keys carried after the signatures. They are not part of the
+/// child hash, not a secret, and not plaintext. An empty trailer is no keys.
+pub fn member_pubs_in(bytes: &[u8]) -> Vec<[u8; 32]> {
+    let Ok(prefix) = signature_prefix_len(bytes) else {
+        return Vec::new();
+    };
+    member_pubs_trailer(&bytes[prefix..]).unwrap_or_default()
+}
+
+/// Append the room's public keys so a relay can verify the certificate
+/// without a side channel. A frame that already carries them is unchanged.
+pub fn attach_member_pubs(frame: Vec<u8>, pubs: &[[u8; 32]]) -> Result<Vec<u8>, Error> {
+    if pubs.is_empty() || pubs.len() > MAX_MEMBERS {
+        return Err(Error::EmptyMembers);
+    }
+    decode(&frame, MAX_MEMBERS)?;
+    if !member_pubs_in(&frame).is_empty() {
+        return Ok(frame);
+    }
+    let mut out = frame;
+    let count = u16::try_from(pubs.len()).map_err(|_| Error::BadFrame)?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for key in pubs {
+        out.extend_from_slice(key);
+    }
+    Ok(out)
+}
+
+fn signature_prefix_len(bytes: &[u8]) -> Result<usize, Error> {
+    if bytes.len() < HEADER_LEN + 2 {
+        return Err(Error::BadFrame);
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&bytes[57..61]);
+    let body_len = u32::from_be_bytes(len_bytes) as usize;
+    if body_len > MAX_PLAINTEXT {
+        return Err(Error::TooLong);
+    }
+    let sig_at = HEADER_LEN.checked_add(body_len).ok_or(Error::BadFrame)?;
+    let rest = bytes.get(sig_at + 2..).ok_or(Error::BadFrame)?;
+    let sig_count = u16::from_be_bytes([bytes[sig_at], bytes[sig_at + 1]]) as usize;
+    if sig_count == 0 || sig_count > MAX_MEMBERS {
+        return Err(Error::BadFrame);
+    }
+    let sig_bytes = sig_count.checked_mul(SIG_LEN).ok_or(Error::BadFrame)?;
+    if rest.len() < sig_bytes {
+        return Err(Error::BadFrame);
+    }
+    Ok(sig_at + 2 + sig_bytes)
+}
+
+fn member_pubs_trailer(tail: &[u8]) -> Option<Vec<[u8; 32]>> {
+    if tail.is_empty() {
+        return Some(Vec::new());
+    }
+    if tail.len() < 2 {
+        return None;
+    }
+    let count = u16::from_be_bytes([tail[0], tail[1]]) as usize;
+    if count == 0 || count > MAX_MEMBERS || tail.len() != 2 + count * 32 {
+        return None;
+    }
+    let mut pubs = Vec::with_capacity(count);
+    for chunk in tail[2..].chunks(32) {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(chunk);
+        pubs.push(key);
+    }
+    Some(pubs)
 }
 
 /// `certificate_complete` for the public keys a relay can be given.

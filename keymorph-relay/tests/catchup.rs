@@ -310,3 +310,109 @@ fn incomplete_certificate_cannot_be_followed_by_the_next_counter() {
     assert_eq!(dir.get(mailbox, decoded.parent).unwrap(), partial.as_slice());
     assert!(dir.get(other, crafted_frame.parent).is_err());
 }
+
+fn put_status(address: &str, pin: [u8; 32], mailbox: [u8; 16], slot: [u8; 32], body: &[u8]) -> u8 {
+    let response = roundtrip(address, pin, &encode_put(mailbox, slot, sha256(body), body)).expect("put");
+    response[0]
+}
+
+#[test]
+fn running_process_reads_member_keys_from_the_stored_frame() {
+    let mut devices = room();
+    let plain = b"\x01hello";
+    let partial = devices[0].propose(plain).unwrap();
+    let pubs = keymorph_core::frame::member_pubs_in(&partial);
+    assert_eq!(pubs, devices[0].member_pubs());
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    assert!(!keymorph_core::frame::certificate_complete_pubs(&decoded, &pubs));
+    let early = keymorph_core::frame::Frame {
+        parent: decoded.child_hash(pubs.len() as u16),
+        counter: decoded.counter + 1,
+        ciphertext: b"second-use".to_vec(),
+        signatures: vec![keymorph_core::frame::MemberSig {
+            index: 0,
+            signature: [7u8; 64],
+        }],
+        ..decoded.clone()
+    }
+    .encode()
+    .unwrap();
+
+    let identity = dev_identity();
+    let pin = identity.pin;
+    let directory = Arc::new(Mutex::new(Directory::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || listen(listener, &identity, directory));
+
+    let mailbox = devices[0].mailbox_id();
+    let other = devices[1].mailbox_id();
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &partial), 0);
+    assert_eq!(
+        put_status(&address, pin, other, early_parent(&early), &early),
+        2,
+        "an incomplete certificate does not open the next counter"
+    );
+
+    let evil_plain = b"\x01evil!";
+    let evil = devices[0].malicious_ciphertext(evil_plain).unwrap();
+    let evil_ct = keymorph_core::frame::decode(&evil, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = decoded.ciphertext.iter().zip(&evil_ct).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = plain.iter().zip(evil_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+    let mut lied = evil.clone();
+    lied[17] ^= 0xff;
+    let lied_slot = other_slot(decoded.parent);
+    let raw_slot = [0x11u8; 32];
+    let cert_slot = [0x22u8; 32];
+    assert_ne!(lied_slot, decoded.parent);
+    assert_ne!(raw_slot, decoded.parent);
+    assert_ne!(cert_slot, decoded.parent);
+    assert_eq!(put_status(&address, pin, mailbox, lied_slot, &lied), 2);
+    assert_eq!(put_status(&address, pin, mailbox, raw_slot, &evil_ct), 2);
+    assert_eq!(put_status(&address, pin, other, decoded.parent, &evil), 2);
+
+    let certified = devices[1].co_sign(&partial).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&certified, 2).unwrap(),
+        &keymorph_core::frame::member_pubs_in(&certified)
+    ));
+    assert_eq!(put_status(&address, pin, mailbox, cert_slot, &certified), 0);
+
+    assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
+    assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
+    let next = devices[0].propose(b"\x01next").unwrap();
+    let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
+    assert_ne!(next_frame.parent, decoded.parent);
+    assert_ne!(next_frame.parent, cert_slot);
+    assert_eq!(next_frame.parent, decoded.child_hash(pubs.len() as u16));
+    assert_eq!(next_frame.counter, decoded.counter + 1);
+    let mut lied_next = next.clone();
+    lied_next[17] ^= 0xff;
+    assert_eq!(put_status(&address, pin, other, next_frame.parent, &lied_next), 2);
+    assert_eq!(put_status(&address, pin, other, next_frame.parent, &next), 0);
+    let got = roundtrip(&address, pin, &encode_get(other, next_frame.parent)).unwrap();
+    assert_eq!(got[0], 0);
+    assert_eq!(&got[5..], next.as_slice());
+    assert_eq!(put_status(&address, pin, mailbox, next_frame.parent, &next), 0);
+
+    let second = keymorph_core::frame::Frame {
+        ciphertext: b"other-pad-use".to_vec(),
+        ..next_frame
+    }
+    .encode()
+    .unwrap();
+    let mut extra = next_frame_slot_from(&next);
+    extra[1] ^= 0xff;
+    assert_eq!(put_status(&address, pin, mailbox, extra, &second), 2);
+}
+
+fn early_parent(frame: &[u8]) -> [u8; 32] {
+    let decoded = keymorph_core::frame::decode(frame, 2).unwrap();
+    decoded.parent
+}
+
+fn next_frame_slot_from(frame: &[u8]) -> [u8; 32] {
+    let decoded = keymorph_core::frame::decode(frame, 2).unwrap();
+    decoded.parent
+}
