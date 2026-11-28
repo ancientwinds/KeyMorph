@@ -242,6 +242,26 @@ pub fn signatures_match_pubs(frame: &Frame, pubs: &[[u8; 32]]) -> bool {
     true
 }
 
+/// Mailbox id for one member of an in-person room. It is the first 16 bytes
+/// of SHA-256 over the member index and the public keys in order. The relay
+/// checks a trailer against this id. It is not a new secret and it is not
+/// plaintext.
+pub fn mailbox_for(member_pubs: &[[u8; 32]], index: u16) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"keymorph-mailbox-v1");
+    hasher.update(index.to_be_bytes());
+    let count = u16::try_from(member_pubs.len()).unwrap_or(u16::MAX);
+    hasher.update(count.to_be_bytes());
+    for (position, key) in member_pubs.iter().enumerate() {
+        hasher.update((position as u16).to_be_bytes());
+        hasher.update(key);
+    }
+    let dig = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&dig[..16]);
+    out
+}
+
 /// Member public keys carried after the signatures. The same keys are inside
 /// the child hash. They are not a secret and not plaintext. An empty trailer
 /// is no keys.

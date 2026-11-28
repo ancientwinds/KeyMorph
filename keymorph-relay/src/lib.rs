@@ -2,10 +2,12 @@
 //! SHA-256 of those bytes. Distinct ciphertext bytes are refused, including a
 //! lied parent, a raw body, and another mailbox, until a stored frame is a
 //! complete member certificate. The member public keys are the trailer on
-//! that frame. The one frame that may follow it has that certificate's child
-//! hash as its parent and a counter one greater. The same ciphertext bytes
-//! may be stored again. The relay does not recover a plaintext. Delete is
-//! addressed by mailbox id.
+//! that frame. The mailbox id is derived from those keys, so a fresh key
+//! cannot establish the member set by writing first. The one frame that may
+//! follow a stored certificate has that certificate's child hash as its
+//! parent, a counter one greater, and a signature from every member. The same
+//! ciphertext bytes may be stored again. The relay does not recover a
+//! plaintext. Delete is addressed by mailbox id.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -62,6 +64,14 @@ impl Directory {
         }
         let incoming = ciphertext_bytes(&body);
         let incoming_pubs = keymorph_core::frame::member_pubs_in(&body);
+        if !incoming_pubs.is_empty() && !mailbox_matches(mailbox, &incoming_pubs) {
+            return Err(RelayError::Conflict);
+        }
+        // One key is not an in-person member set. Writing it first, even to
+        // the mailbox that key derives, must not open a later ciphertext.
+        if incoming_pubs.len() == 1 {
+            return Err(RelayError::Conflict);
+        }
         if self.signer_set_changes(&incoming, &incoming_pubs) {
             return Err(RelayError::Conflict);
         }
@@ -236,6 +246,12 @@ impl Directory {
             carried
         }
     }
+}
+
+/// The mailbox was fixed when the public keys were exchanged. A trailer
+/// establishes that set only when the address is the id those keys derive.
+fn mailbox_matches(mailbox: [u8; 16], pubs: &[[u8; 32]]) -> bool {
+    (0..pubs.len() as u16).any(|index| keymorph_core::frame::mailbox_for(pubs, index) == mailbox)
 }
 
 fn same_step(stored: &keymorph_core::frame::Frame, incoming: &keymorph_core::frame::Frame) -> bool {

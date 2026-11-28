@@ -526,6 +526,108 @@ fn running_process_rejects_a_one_member_successor() {
     assert_eq!(&got[5..], full.as_slice());
 }
 
+fn one_key_certificate(
+    fresh: &ed25519_dalek::SigningKey,
+    conv: [u8; 16],
+    parent: [u8; 32],
+    counter: u64,
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    let pubs = [fresh.verifying_key().to_bytes()];
+    let hash = keymorph_core::frame::child_hash(
+        keymorph_core::frame::VERSION,
+        &conv,
+        &parent,
+        counter,
+        ciphertext,
+        &pubs,
+    );
+    keymorph_core::frame::attach_member_pubs(
+        keymorph_core::frame::Frame {
+            version: keymorph_core::frame::VERSION,
+            conv,
+            parent,
+            counter,
+            ciphertext: ciphertext.to_vec(),
+            signatures: vec![keymorph_core::frame::MemberSig {
+                index: 0,
+                signature: keymorph_core::frame::sign_hash(fresh, &hash),
+            }],
+        }
+        .encode()
+        .unwrap(),
+        &pubs,
+    )
+    .unwrap()
+}
+
+#[test]
+fn running_process_rejects_a_fresh_key_on_an_empty_mailbox() {
+    let mut devices = room();
+    let plain = b"\x01hello";
+    let evil_plain = b"\x01evil!";
+    let other_plain = b"\x01other";
+    let partial = devices[0].propose(plain).unwrap();
+    let evil = devices[0].malicious_ciphertext(evil_plain).unwrap();
+    let other = devices[0].malicious_ciphertext(other_plain).unwrap();
+    let decoded = keymorph_core::frame::decode(&partial, 2).unwrap();
+    let evil_ct = keymorph_core::frame::decode(&evil, 2).unwrap().ciphertext;
+    let other_ct = keymorph_core::frame::decode(&other, 2).unwrap().ciphertext;
+    let xor_c: Vec<u8> = decoded.ciphertext.iter().zip(&evil_ct).map(|(a, b)| a ^ b).collect();
+    let xor_p: Vec<u8> = plain.iter().zip(evil_plain).map(|(a, b)| a ^ b).collect();
+    assert_eq!(xor_c, xor_p);
+
+    let fresh = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let fresh_pubs = [fresh.verifying_key().to_bytes()];
+    let honest_pubs = devices[0].member_pubs();
+    let mailbox = devices[0].mailbox_id();
+    assert_eq!(mailbox, keymorph_core::frame::mailbox_for(&honest_pubs, 0));
+    assert_ne!(mailbox, keymorph_core::frame::mailbox_for(&fresh_pubs, 0));
+
+    let first = one_key_certificate(&fresh, decoded.conv, decoded.parent, 0, &decoded.ciphertext);
+    let first_frame = keymorph_core::frame::decode(&first, 1).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&first_frame, &fresh_pubs));
+    let second_parent = first_frame.child_hash(&fresh_pubs);
+    let second = one_key_certificate(&fresh, decoded.conv, second_parent, 1, &evil_ct);
+    let second_frame = keymorph_core::frame::decode(&second, 1).unwrap();
+    let third_parent = second_frame.child_hash(&fresh_pubs);
+    let third = one_key_certificate(&fresh, decoded.conv, third_parent, 2, &other_ct);
+
+    let (address, pin) = listen_on();
+    let fresh_mailbox = keymorph_core::frame::mailbox_for(&fresh_pubs, 0);
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &first), 2);
+    assert_eq!(put_status(&address, pin, fresh_mailbox, decoded.parent, &first), 2);
+    assert_eq!(put_status(&address, pin, mailbox, second_parent, &second), 2);
+    assert_eq!(put_status(&address, pin, fresh_mailbox, second_parent, &second), 2);
+    assert_eq!(put_status(&address, pin, mailbox, third_parent, &third), 2);
+    assert_eq!(put_status(&address, pin, fresh_mailbox, third_parent, &third), 2);
+    let missing_pad = roundtrip(&address, pin, &encode_get(mailbox, second_parent)).unwrap();
+    assert_eq!(missing_pad[0], 1);
+    let missing_fresh = roundtrip(&address, pin, &encode_get(fresh_mailbox, second_parent)).unwrap();
+    assert_eq!(missing_fresh[0], 1);
+    let missing_third = roundtrip(&address, pin, &encode_get(mailbox, third_parent)).unwrap();
+    assert_eq!(missing_third[0], 1);
+
+    let certified = devices[1].co_sign(&partial).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(
+        &keymorph_core::frame::decode(&certified, 2).unwrap(),
+        &honest_pubs
+    ));
+    assert_eq!(put_status(&address, pin, mailbox, decoded.parent, &certified), 0);
+    let got = roundtrip(&address, pin, &encode_get(mailbox, decoded.parent)).unwrap();
+    assert_eq!(&got[5..], certified.as_slice());
+
+    assert_eq!(devices[0].apply_frame(&certified), ApplyOutcome::Applied);
+    assert_eq!(devices[1].apply_frame(&certified), ApplyOutcome::Applied);
+    let proposed = devices[0].propose(b"\x01next").unwrap();
+    let next = devices[1].co_sign(&proposed).unwrap();
+    let next_frame = keymorph_core::frame::decode(&next, 2).unwrap();
+    assert!(keymorph_core::frame::certificate_complete_pubs(&next_frame, &honest_pubs));
+    assert_eq!(put_status(&address, pin, mailbox, next_frame.parent, &next), 0);
+    let got_next = roundtrip(&address, pin, &encode_get(mailbox, next_frame.parent)).unwrap();
+    assert_eq!(&got_next[5..], next.as_slice());
+}
+
 #[test]
 fn running_process_rejects_a_fresh_key_on_the_same_ciphertext() {
     let mut devices = room();

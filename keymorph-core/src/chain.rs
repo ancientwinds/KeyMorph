@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::frame::{
-    attach_member_pubs, certificate_complete, child_hash, decode, sign_hash, verify_strict_bytes,
-    Frame, MemberSig, VERSION,
+    attach_member_pubs, certificate_complete, child_hash, decode, mailbox_for, sign_hash,
+    verify_strict_bytes, Frame, MemberSig, VERSION,
 };
 use crate::map::{fingerprint, State};
 use crate::pad::{pad, xor_with_pad};
@@ -741,13 +741,12 @@ impl CryptoRng for OsEntropy {}
 pub fn room(members: usize, state: State, conv: [u8; 16]) -> Result<Vec<Device>, Error> {
     let mut entropy = OsEntropy;
     let mut keys = Vec::with_capacity(members);
-    let mut boxes = Vec::with_capacity(members);
-    for index in 0..members {
+    for _ in 0..members {
         keys.push(SigningKey::generate(&mut entropy));
-        let mut id = [0u8; 16];
-        id[0] = index as u8;
-        entropy.fill_bytes(&mut id[1..]);
-        boxes.push(id);
     }
+    let pubs: Vec<[u8; 32]> = keys.iter().map(|key| key.verifying_key().to_bytes()).collect();
+    let boxes: Vec<[u8; 16]> = (0..members)
+        .map(|index| mailbox_for(&pubs, index as u16))
+        .collect();
     Device::bootstrap(state, conv, 0, keys, boxes, &mut entropy)
 }
