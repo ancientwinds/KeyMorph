@@ -118,6 +118,17 @@ pub enum ApplyOutcome {
     Unchanged,
 }
 
+/// The receipt a phone may send after it has decrypted a frame. It is that
+/// member's existing signature on the child hash. It is not the plaintext,
+/// the pad, or a hash of either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecryptionReceipt {
+    pub mailbox: [u8; 16],
+    pub slot: [u8; 32],
+    pub member: u16,
+    pub signature: [u8; 64],
+}
+
 pub struct Mailbox {
     slots: BTreeMap<[u8; 32], Vec<u8>>,
 }
@@ -556,6 +567,42 @@ impl Device {
     pub fn ingest_mailbox(&mut self, bytes: &[u8]) -> ApplyOutcome {
         // A state encoding is not a frame. Parsing it must not install a state.
         self.apply_frame(bytes)
+    }
+
+    /// After a successful decrypt, the receipt is this member's signature
+    /// already on the frame. A failed decrypt returns nothing, and this does
+    /// not move the chain.
+    pub fn receipt_after_decrypt(&self, frame_bytes: &[u8]) -> Option<DecryptionReceipt> {
+        if self.chain.destroyed {
+            return None;
+        }
+        let Ok(frame) = decode(frame_bytes, self.chain.members.len()) else {
+            return None;
+        };
+        if frame.version != VERSION || frame.conv != self.chain.conv {
+            return None;
+        }
+        let mut plain = match self.recover(&frame.ciphertext) {
+            Ok(plain) => plain,
+            Err(_) => return None,
+        };
+        plain.zeroize();
+        let Some(on_frame) = frame.signatures.iter().find(|sig| sig.index == self.index) else {
+            return None;
+        };
+        let hash = frame.child_hash(&self.member_pubs());
+        let Some(key) = self.chain.members.get(usize::from(self.index)) else {
+            return None;
+        };
+        if !verify_strict_bytes(key, &hash, &on_frame.signature) {
+            return None;
+        }
+        Some(DecryptionReceipt {
+            mailbox: self.mailbox_id,
+            slot: frame.parent,
+            member: self.index,
+            signature: on_frame.signature,
+        })
     }
 
     fn wipe_local(&mut self) {

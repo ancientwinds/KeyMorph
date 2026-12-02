@@ -682,6 +682,35 @@ pub fn encode_delete(mailbox: [u8; 16]) -> Vec<u8> {
     encode(3, mailbox, [0u8; 32], [0u8; 32], &[])
 }
 
+/// Send the receipt for a frame this phone decrypted. A failed decrypt does
+/// not touch the server. The request is the member's existing signature.
+pub fn send_decryption_receipt(
+    device: &keymorph_core::Device,
+    frame: &[u8],
+    address: &str,
+    pin: [u8; 32],
+) -> Result<bool, RelayError> {
+    deliver_decryption_receipt(device, frame, |request| {
+        roundtrip(address, pin, request).map(|_| ())
+    })
+}
+
+pub fn deliver_decryption_receipt<F>(
+    device: &keymorph_core::Device,
+    frame: &[u8],
+    mut send: F,
+) -> Result<bool, RelayError>
+where
+    F: FnMut(&[u8]) -> Result<(), RelayError>,
+{
+    let Some(receipt) = device.receipt_after_decrypt(frame) else {
+        return Ok(false);
+    };
+    let request = encode_receipt(receipt.mailbox, receipt.slot, receipt.member, &receipt.signature);
+    send(&request)?;
+    Ok(true)
+}
+
 /// A receipt is the member index and the signature already on the frame.
 /// The hash field is zero. The plaintext and the pad are not in the request.
 pub fn encode_receipt(mailbox: [u8; 16], slot: [u8; 32], member: u16, signature: &[u8; 64]) -> Vec<u8> {
@@ -917,5 +946,68 @@ mod tests {
         assert_eq!(take_receipt(&mut dir, &request), Err(RelayError::Bad));
         dir.receipt(mailbox, slot, 0, sig0).unwrap();
         assert_eq!(dir.get(mailbox, slot).unwrap(), frame.as_slice());
+    }
+
+    #[test]
+    fn a_successful_decrypt_sends_the_receipt_and_a_failed_decrypt_does_not() {
+        let (holder, peer, frame, _mailbox, slot) = stored_room();
+        let plain = b"\x01hello";
+        let (_, sig1) = signatures_of(&frame);
+        let head = peer.head();
+        let counter = peer.counter();
+        let holder_head = holder.head();
+        let holder_counter = holder.counter();
+        let mut sent = Vec::new();
+        assert!(deliver_decryption_receipt(&peer, &frame, |request| {
+            sent.push(request.to_vec());
+            Ok(())
+        })
+        .unwrap());
+        let expected = encode_receipt(peer.mailbox_id(), slot, peer.index(), &sig1);
+        assert_eq!(sent, vec![expected]);
+        assert!(!sent[0].windows(plain.len()).any(|window| window == plain));
+        assert_eq!(&sent[0][49..81], &[0u8; 32]);
+        assert_eq!(peer.head(), head);
+        assert_eq!(peer.counter(), counter);
+        let mut bad = frame.clone();
+        bad[61] ^= 0xff;
+        let mut failed_sent = false;
+        assert!(!deliver_decryption_receipt(&peer, &bad, |_| {
+            failed_sent = true;
+            Ok(())
+        })
+        .unwrap());
+        assert!(!failed_sent);
+        assert_eq!(holder.head(), holder_head);
+        assert_eq!(holder.counter(), holder_counter);
+
+        let identity = dev_identity();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let config = Arc::clone(&identity.server);
+        let directory = Arc::new(Mutex::new(Directory::default()));
+        let dir = Arc::clone(&directory);
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle(stream, &config, &dir).ok();
+                }
+            }
+        });
+        let put = roundtrip(
+            &address,
+            identity.pin,
+            &encode_put(peer.mailbox_id(), slot, sha256(&frame), &frame),
+        )
+        .unwrap();
+        assert_eq!(put[0], 0);
+        let mut response = Vec::new();
+        assert!(deliver_decryption_receipt(&peer, &frame, |request| {
+            response = roundtrip(&address, identity.pin, request)?;
+            Ok(())
+        })
+        .unwrap());
+        assert_eq!(response.first().copied(), Some(0));
+        assert!(!send_decryption_receipt(&peer, &bad, &address, identity.pin).unwrap());
     }
 }

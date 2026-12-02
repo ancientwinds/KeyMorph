@@ -19,7 +19,7 @@ pub mod skew;
 pub mod transcript;
 pub mod wipe;
 
-pub use chain::{ApplyOutcome, Device, Mailbox, MemoryStore, RecordingRelay};
+pub use chain::{ApplyOutcome, DecryptionReceipt, Device, Mailbox, MemoryStore, RecordingRelay};
 pub use frame::Frame;
 pub use map::{
     fingerprint, kappa, rule_index, wrap, wrap_signed_mod, Agent, State, N,

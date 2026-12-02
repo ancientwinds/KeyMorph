@@ -32,11 +32,12 @@ class MainActivity : ComponentActivity() {
         val mailbox = MailboxSettings(File(filesDir, "mailbox-url"))
         val localPin = LocalPinStore(File(filesDir, "mailbox-pin"))
         val session = RelaySession(mailbox, localPin)
+        val receipts = PhoneReceipts { request -> queueReceipt(session, request) }
         setContent {
             DisableSelection {
                 Column {
                     MailboxEditor(session, mailbox, localPin)
-                    Conversation(onKill = { KillSwitch.fire(this@MainActivity) { } })
+                    Conversation(receipts, onKill = { KillSwitch.fire(this@MainActivity) { } })
                 }
             }
         }
@@ -84,13 +85,14 @@ private fun MailboxEditor(session: RelaySession, mailbox: MailboxSettings, local
 }
 
 @Composable
-private fun Conversation(onKill: () -> Unit) {
+private fun Conversation(receipts: PhoneReceipts, onKill: () -> Unit) {
     Text(
         text = "",
         modifier = Modifier.semantics { contentDescription = "conversation" },
     )
-    // onKill is invoked from the destroy control. It is not a share action.
+    // onKill is the destroy control. receipts sends only after a decrypt.
     if (false) {
+        receipts.afterDecrypt(false, ByteArray(16), ByteArray(32), 0, ByteArray(64))
         onKill()
     }
 }
