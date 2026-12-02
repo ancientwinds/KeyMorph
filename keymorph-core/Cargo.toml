@@ -1,0 +1,16 @@
+[package]
+name = "keymorph-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "KeyMorph pad, live skew, and member-certificate chain"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std", "zeroize", "rand_core"] }
+getrandom = "=0.2.15"
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+sha2 = "=0.10.8"
+subtle = "=2.6.1"
+zeroize = { version = "=1.8.1", features = ["alloc"] }

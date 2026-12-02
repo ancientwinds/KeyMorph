@@ -1,0 +1,28 @@
+{
+  "pass_recorded": false,
+  "generator": "kappa of factor-0 walks of the Random(1) Java state. Not Rijndael. Not a stored 2015 p-value.",
+  "commit": "recorded with this tree",
+  "bits": 1048576000,
+  "sequences": 1000,
+  "significance": 0.01,
+  "uniformity_floor": 0.0001,
+  "note": "A pass here would not license a sentence about the successor, and the reverse is also not a license.",
+  "reason": "A skipped SP 800-22 test fails the record. This is not a NIST pass unless pass_recorded is true.",
+  "tests": [
+    {"name": "frequency", "p_value": 0.23558918487540745, "passed": true, "applicable": true, "detail": "proportion=0.9900 uniformity=0.235589 partitions=1 failed=0"},
+    {"name": "block_frequency", "p_value": 0.8219372630540793, "passed": true, "applicable": true, "detail": "proportion=0.9810 uniformity=0.821937 partitions=1 failed=0"},
+    {"name": "runs", "p_value": 0.9618685402618374, "passed": true, "applicable": true, "detail": "proportion=0.9880 uniformity=0.961869 partitions=1 failed=0"},
+    {"name": "longest_run", "p_value": 0.13112226701346336, "passed": true, "applicable": true, "detail": "proportion=0.9950 uniformity=0.131122 partitions=1 failed=0"},
+    {"name": "rank", "p_value": 0.02452120018386658, "passed": true, "applicable": true, "detail": "proportion=0.9910 uniformity=0.024521 partitions=1 failed=0"},
+    {"name": "spectral", "p_value": 0.1958644508951412, "passed": true, "applicable": true, "detail": "proportion=0.9870 uniformity=0.195864 partitions=1 failed=0"},
+    {"name": "non_overlapping_template", "p_value": 0.0012960727168869351, "passed": false, "applicable": true, "detail": "proportion=0.9790 uniformity=0.001296 partitions=148 failed=1"},
+    {"name": "overlapping_template", "p_value": 0.4299225237855404, "passed": true, "applicable": true, "detail": "proportion=0.9870 uniformity=0.429923 partitions=1 failed=0"},
+    {"name": "universal", "p_value": 0.284024135877184, "passed": true, "applicable": true, "detail": "proportion=0.9880 uniformity=0.284024 partitions=1 failed=0"},
+    {"name": "linear_complexity", "p_value": 0.6225460056339921, "passed": true, "applicable": true, "detail": "proportion=0.9930 uniformity=0.622546 partitions=1 failed=0"},
+    {"name": "serial", "p_value": 0.3361107939398654, "passed": true, "applicable": true, "detail": "proportion=0.9910 uniformity=0.336111 partitions=2 failed=0"},
+    {"name": "approximate_entropy", "p_value": 0.020268821191260295, "passed": true, "applicable": true, "detail": "proportion=0.9910 uniformity=0.020269 partitions=1 failed=0"},
+    {"name": "cumulative_sums", "p_value": 0.38211454207774287, "passed": true, "applicable": true, "detail": "proportion=0.9880 uniformity=0.382115 partitions=2 failed=0"},
+    {"name": "random_excursions", "p_value": 0.08103737577266575, "passed": true, "applicable": true, "detail": "proportion=0.9848 uniformity=0.081037 partitions=8 failed=0"},
+    {"name": "random_excursions_variant", "p_value": 0.0033397747913482987, "passed": true, "applicable": true, "detail": "proportion=0.9882 uniformity=0.003340 partitions=18 failed=0"}
+  ]
+}
