@@ -12,7 +12,7 @@
 
 mod endpoint;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,9 @@ struct Slot {
 pub struct Directory {
     slots: BTreeMap<([u8; 16], [u8; 32]), Slot>,
     members: Vec<[u8; 32]>,
+    /// Member indices that have presented their existing signature for a frame.
+    /// This is not chain state and it does not contain a plaintext or a pad.
+    receipts: BTreeMap<([u8; 16], [u8; 32]), BTreeSet<u16>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +128,68 @@ impl Directory {
     pub fn delete_mailbox(&mut self, mailbox: [u8; 16]) -> usize {
         let before = self.slots.len();
         self.slots.retain(|(id, _), _| *id != mailbox);
+        self.receipts.retain(|(id, _), _| *id != mailbox);
         before - self.slots.len()
+    }
+
+    /// Record one member's existing signature on this frame's child hash.
+    /// The signature is the one already on the stored certificate. Plaintext,
+    /// the pad, and a hash of either are not accepted. The frame is removed
+    /// only after every current member has a receipt. A duplicate does not
+    /// delete it. This does not advance a chain.
+    pub fn receipt(
+        &mut self,
+        mailbox: [u8; 16],
+        slot: [u8; 32],
+        member: u16,
+        signature: [u8; 64],
+    ) -> Result<(), RelayError> {
+        let Some(stored) = self.slots.get(&(mailbox, slot)) else {
+            return Err(RelayError::Missing);
+        };
+        let body = stored.body.clone();
+        let pubs = keymorph_core::frame::member_pubs_in(&body);
+        if pubs.len() < 2 || !mailbox_matches(mailbox, &pubs) {
+            return Err(RelayError::Conflict);
+        }
+        let Ok(frame) = keymorph_core::frame::decode(&body, pubs.len()) else {
+            return Err(RelayError::Conflict);
+        };
+        if !keymorph_core::frame::certificate_complete_pubs(&frame, &pubs) {
+            return Err(RelayError::Conflict);
+        }
+        let Some(on_frame) = frame.signatures.iter().find(|sig| sig.index == member) else {
+            return Err(RelayError::Conflict);
+        };
+        if usize::from(member) >= pubs.len() || on_frame.signature != signature {
+            return Err(RelayError::Conflict);
+        }
+        let complete = {
+            let recorded = self.receipts.entry((mailbox, slot)).or_default();
+            if !recorded.insert(member) {
+                return Ok(());
+            }
+            recorded.len() == pubs.len()
+        };
+        if complete {
+            self.drop_frame(&body, &pubs);
+        }
+        Ok(())
+    }
+
+    fn drop_frame(&mut self, body: &[u8], pubs: &[[u8; 32]]) {
+        let keys: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|((stored_mailbox, _), stored)| {
+                stored.body.as_slice() == body && mailbox_matches(*stored_mailbox, pubs)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.slots.remove(&key);
+            self.receipts.remove(&key);
+        }
     }
 }
 
@@ -461,8 +525,22 @@ fn dispatch(directory: &Arc<Mutex<Directory>>, request: Request) -> Response {
             dir.delete_mailbox(request.mailbox);
             Response { status: 0, body: Vec::new() }
         }
+        4 => match take_receipt(&mut dir, &request) {
+            Ok(()) => Response { status: 0, body: Vec::new() },
+            Err(err) => Response { status: status_byte(err), body: Vec::new() },
+        },
         _ => Response { status: status_byte(RelayError::Bad), body: Vec::new() },
     }
+}
+
+fn take_receipt(dir: &mut Directory, request: &Request) -> Result<(), RelayError> {
+    if request.cipher_hash != [0u8; 32] || request.body.len() != 66 {
+        return Err(RelayError::Bad);
+    }
+    let member = u16::from_be_bytes([request.body[0], request.body[1]]);
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&request.body[2..]);
+    dir.receipt(request.mailbox, request.slot, member, signature)
 }
 
 fn status_byte(err: RelayError) -> u8 {
@@ -604,6 +682,15 @@ pub fn encode_delete(mailbox: [u8; 16]) -> Vec<u8> {
     encode(3, mailbox, [0u8; 32], [0u8; 32], &[])
 }
 
+/// A receipt is the member index and the signature already on the frame.
+/// The hash field is zero. The plaintext and the pad are not in the request.
+pub fn encode_receipt(mailbox: [u8; 16], slot: [u8; 32], member: u16, signature: &[u8; 64]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(66);
+    body.extend_from_slice(&member.to_be_bytes());
+    body.extend_from_slice(signature);
+    encode(4, mailbox, slot, [0u8; 32], &body)
+}
+
 fn encode(op: u8, mailbox: [u8; 16], slot: [u8; 32], cipher_hash: [u8; 32], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + 16 + 32 + 32 + 4 + body.len());
     out.push(op);
@@ -733,5 +820,102 @@ mod tests {
         drop(listener);
         assert!(open_listener("").is_err());
         assert!(open_listener("not-an-address").is_err());
+    }
+
+    fn stored_room() -> (keymorph_core::Device, keymorph_core::Device, Vec<u8>, [u8; 16], [u8; 32]) {
+        let mut devices = keymorph_core::chain::room(2, keymorph_core::State::crafted(), [4u8; 16]).unwrap();
+        let mut frame = devices[0].propose(b"\x01hello").unwrap();
+        frame = devices[1].co_sign(&frame).unwrap();
+        let decoded = keymorph_core::frame::decode(&frame, 2).unwrap();
+        let mailbox = devices[0].mailbox_id();
+        let slot = decoded.parent;
+        let peer = devices.pop().unwrap();
+        let holder = devices.pop().unwrap();
+        (holder, peer, frame, mailbox, slot)
+    }
+
+    fn signatures_of(frame: &[u8]) -> ([u8; 64], [u8; 64]) {
+        let decoded = keymorph_core::frame::decode(frame, 2).unwrap();
+        let sig = |index: u16| {
+            decoded
+                .signatures
+                .iter()
+                .find(|item| item.index == index)
+                .unwrap()
+                .signature
+        };
+        (sig(0), sig(1))
+    }
+
+    fn put_frame(dir: &mut Directory, mailbox: [u8; 16], slot: [u8; 32], frame: &[u8]) {
+        dir.put(mailbox, slot, sha256(frame), frame.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn all_members_receipts_delete_the_frame() {
+        let (mut holder, peer, frame, mailbox, slot) = stored_room();
+        let head = holder.head();
+        let counter = holder.counter();
+        let peer_head = peer.head();
+        let peer_counter = peer.counter();
+        let (sig0, sig1) = signatures_of(&frame);
+        let plain = b"\x01hello";
+        let mut dir = Directory::default();
+        put_frame(&mut dir, mailbox, slot, &frame);
+        let other = peer.mailbox_id();
+        put_frame(&mut dir, other, slot, &frame);
+        let encoded = encode_receipt(mailbox, slot, 0, &sig0);
+        assert!(!encoded.windows(plain.len()).any(|window| window == plain));
+        assert_eq!(&encoded[49..81], &[0u8; 32]);
+        dir.receipt(mailbox, slot, 0, sig0).unwrap();
+        assert_eq!(dir.get(mailbox, slot).unwrap(), frame.as_slice());
+        dir.receipt(mailbox, slot, 0, sig0).unwrap();
+        assert_eq!(dir.get(mailbox, slot).unwrap(), frame.as_slice());
+        dir.receipt(mailbox, slot, 1, sig1).unwrap();
+        assert_eq!(dir.get(mailbox, slot), Err(RelayError::Missing));
+        assert_eq!(dir.get(other, slot), Err(RelayError::Missing));
+        assert_eq!(holder.head(), head);
+        assert_eq!(holder.counter(), counter);
+        assert_eq!(peer.head(), peer_head);
+        assert_eq!(peer.counter(), peer_counter);
+        assert_eq!(holder.apply_frame(&frame), keymorph_core::ApplyOutcome::Applied);
+        assert_eq!(holder.counter(), counter + 1);
+    }
+
+    #[test]
+    fn a_missing_member_does_not_delete_the_frame() {
+        let (_holder, _peer, frame, mailbox, slot) = stored_room();
+        let (sig0, _) = signatures_of(&frame);
+        let mut dir = Directory::default();
+        put_frame(&mut dir, mailbox, slot, &frame);
+        dir.receipt(mailbox, slot, 0, sig0).unwrap();
+        assert_eq!(dir.get(mailbox, slot).unwrap(), frame.as_slice());
+    }
+
+    #[test]
+    fn a_bad_receipt_does_not_delete_the_frame() {
+        let (_holder, _peer, frame, mailbox, slot) = stored_room();
+        let (sig0, _) = signatures_of(&frame);
+        let mut dir = Directory::default();
+        put_frame(&mut dir, mailbox, slot, &frame);
+        let mut flipped = sig0;
+        flipped[0] ^= 0xff;
+        assert_eq!(dir.receipt(mailbox, slot, 0, flipped), Err(RelayError::Conflict));
+        assert_eq!(dir.receipt(mailbox, slot, 9, sig0), Err(RelayError::Conflict));
+        assert_eq!(dir.receipt(mailbox, slot, 1, sig0), Err(RelayError::Conflict));
+        assert_eq!(dir.receipt(mailbox, [0x11; 32], 0, sig0), Err(RelayError::Missing));
+        let mut request = Request {
+            op: 4,
+            mailbox,
+            slot,
+            cipher_hash: sha256(b"\x01hello"),
+            body: encode_receipt(mailbox, slot, 0, &sig0).split_off(1 + 16 + 32 + 32 + 4),
+        };
+        assert_eq!(take_receipt(&mut dir, &request), Err(RelayError::Bad));
+        request.cipher_hash = [0u8; 32];
+        request.body = b"\x01hello".to_vec();
+        assert_eq!(take_receipt(&mut dir, &request), Err(RelayError::Bad));
+        dir.receipt(mailbox, slot, 0, sig0).unwrap();
+        assert_eq!(dir.get(mailbox, slot).unwrap(), frame.as_slice());
     }
 }
