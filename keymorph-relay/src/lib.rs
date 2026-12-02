@@ -10,10 +10,17 @@
 //! be stored again. The relay does not recover a plaintext. Delete is
 //! addressed by mailbox id.
 
+mod endpoint;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+
+pub use endpoint::{
+    exchange_saved, load_local_pin, load_mailbox_url, parse_mailbox_url, roundtrip_url,
+    save_local_pin, save_mailbox_url, server_name, MailboxTarget,
+};
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
@@ -369,6 +376,46 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Bind address for the development mailbox. A `--bind` argument wins, then
+/// the environment value, then the local default. This is the listener, not
+/// a client fallback.
+pub fn bind_address_from(args: &[String], env_value: Option<&str>) -> String {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--bind" {
+            if let Some(value) = args.next() {
+                return value.clone();
+            }
+        } else if let Some(value) = arg.strip_prefix("--bind=") {
+            return value.to_string();
+        } else if !arg.starts_with('-') {
+            return arg.clone();
+        }
+    }
+    env_value.unwrap_or("127.0.0.1:9443").to_string()
+}
+
+pub fn open_listener(bind: &str) -> Result<TcpListener, RelayError> {
+    TcpListener::bind(bind).map_err(|_| RelayError::Bad)
+}
+
+/// Development mailbox process. The pin is printed for the operator to carry.
+/// No secret file is written.
+pub fn run_dev_mailbox() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env_bind = std::env::var("KEYMORPH_RELAY_BIND").ok();
+    let bind = bind_address_from(&args, env_bind.as_deref());
+    let identity = dev_identity();
+    eprintln!("pin {}", hex_pin(&identity.pin));
+    eprintln!("mailbox {bind}");
+    let listener = open_listener(&bind).expect("bind");
+    listen(listener, &identity, Arc::new(Mutex::new(Directory::default())));
+}
+
+fn hex_pin(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub fn listen(listener: TcpListener, identity: &Identity, directory: Arc<Mutex<Directory>>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -521,7 +568,7 @@ fn client_config(pin: [u8; 32]) -> ClientConfig {
 
 pub fn roundtrip(address: &str, pin: [u8; 32], request: &[u8]) -> Result<Vec<u8>, RelayError> {
     let tcp = TcpStream::connect(address).map_err(|_| RelayError::Bad)?;
-    let name = ServerName::try_from("localhost").map_err(|_| RelayError::Bad)?;
+    let name = server_name(address)?;
     let conn = ClientConnection::new(Arc::new(client_config(pin)), name).map_err(|_| RelayError::Bad)?;
     let mut tls = StreamOwned::new(conn, tcp);
     tls.write_all(request).map_err(|_| RelayError::Bad)?;
@@ -668,5 +715,23 @@ mod tests {
         assert_eq!(response[0], 0);
         assert!(response.ends_with(&body));
         assert!(roundtrip(&address, [0u8; 32], &encode_get(mailbox, slot)).is_err());
+    }
+
+    #[test]
+    fn listener_accepts_a_configured_bind_address() {
+        assert_eq!(
+            bind_address_from(&["--bind".into(), "127.0.0.1:0".into()], Some("10.0.0.1:1")),
+            "127.0.0.1:0"
+        );
+        assert_eq!(bind_address_from(&[], Some("192.0.2.10:9443")), "192.0.2.10:9443");
+        assert_eq!(bind_address_from(&[], None), "127.0.0.1:9443");
+        let configured = bind_address_from(&["127.0.0.1:0".into()], None);
+        let listener = open_listener(&configured).unwrap();
+        let bound = listener.local_addr().unwrap();
+        assert_eq!(bound.ip().to_string(), "127.0.0.1");
+        assert_ne!(bound.port(), 0);
+        drop(listener);
+        assert!(open_listener("").is_err());
+        assert!(open_listener("not-an-address").is_err());
     }
 }
